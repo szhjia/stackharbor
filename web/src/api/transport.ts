@@ -1,12 +1,17 @@
 import { isDesktop, nativeInvoke, withDeadline } from "../desktop/bridge";
 
+// Initial desktop connection can require a launch failure, a registration
+// refresh and a fresh launch attempt.
+const desktopConnectionDeadline = 45_000;
+
 export async function transportRequest(path: string, init: RequestInit, fetcher: typeof fetch): Promise<Response> {
   if (!isDesktop()) return fetcher(path, init);
+  const method = init.method ?? "GET";
   const result = await withDeadline(nativeInvoke<{ status: number; body: string }>("desktop_request", {
-    method: init.method ?? "GET",
+    method,
     path,
     ...(typeof init.body === "string" ? { body: init.body } : {}),
-  }));
+  }), method === "GET" ? desktopConnectionDeadline : undefined);
   return new Response(result.body, { status: result.status, headers: { "Content-Type": "application/json" } });
 }
 
@@ -47,7 +52,7 @@ export function openEventStream(path: string): EventStream {
     },
   };
   const fail = () => { if (!closed) source.onerror?.(); };
-  timeout = setTimeout(fail, 11000);
+  timeout = setTimeout(fail, desktopConnectionDeadline);
   void import("@tauri-apps/api/core").then(async ({ Channel }) => {
     if (closed) return;
     channel = new Channel<StreamMessage>((message) => {

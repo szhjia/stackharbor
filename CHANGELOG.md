@@ -6,6 +6,13 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Start desktop agreement, required CLI/skill and PATH choices selected while
+  keeping them editable until Install. Show the complete installation agreement
+  through an inline dialog link in the system-preferred or selected language.
+  Keep login startup unchanged and conflicting-file migration explicitly opt-in.
+
 ## [0.9.3] - 2026-11-19
 
 ### Added

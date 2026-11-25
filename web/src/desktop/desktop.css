@@ -22,3 +22,7 @@
 .workspace-catalogue-identity { display: flex; gap: var(--space-2-5); align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
 .workspace-catalogue-meta { color: var(--muted-foreground); font-size: var(--type-sm); }
 @variant mobile { .desktop-facts { grid-template-columns: 1fr; gap: var(--space-1); } .desktop-facts dd { margin-bottom: var(--space-2); } .desktop-section { padding: var(--space-4); } }
+
+.desktop-agreement-link { display: inline; height: auto; padding: 0; vertical-align: baseline; font-size: inherit; line-height: inherit; text-decoration: underline; }
+.desktop-agreement-dialog { width: calc(100vw - var(--space-8)); max-width: var(--desktop-agreement-dialog-max-width); max-height: calc(100dvh - var(--space-8)); grid-template-rows: auto auto minmax(0, 1fr) auto auto; }
+.desktop-agreement-dialog .desktop-agreement { min-height: 0; max-height: var(--desktop-agreement-dialog-content-max-height); }

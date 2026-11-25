@@ -13,6 +13,12 @@ function read(key: string) {
 function save(key: string, value: string) {
   try { localStorage.setItem(key, value); } catch { /* Preferences still apply without browser storage. */ }
 }
+function readLanguage(): Language {
+  const saved = read(languageKey);
+  if (saved === "en" || saved === "zh-CN") return saved;
+  const systemLanguage = navigator.languages[0] ?? navigator.language;
+  return systemLanguage.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+}
 function readFontSize(): FontSize {
   const value = read(fontSizeKey);
   return value === "md" || value === "lg" ? value : "sm";
@@ -32,7 +38,7 @@ export function applyPreferences(language: Language, theme: Theme, fontSize: Fon
   document.documentElement.dataset.fontSize = fontSize;
 }
 export function initializePreferences() {
-  applyPreferences(read(languageKey) === "zh-CN" ? "zh-CN" : "en", readTheme(), readFontSize());
+  applyPreferences(readLanguage(), readTheme(), readFontSize());
 }
 type Translator = (text: string, values?: Record<string, string | number>) => string;
 const interpolate: Translator = (text, values) => text.replace(/\{(\w+)\}/g, (match, key) => String(values?.[key] ?? match));
@@ -41,7 +47,7 @@ const Preferences = createContext({
   setLanguage: (_value: Language) => {}, setTheme: (_value: Theme) => {}, setFontSize: (_value: FontSize) => {}, t: interpolate,
 });
 export function PreferencesProvider({children}: {children: ReactNode}) {
-  const [language, updateLanguage] = useState<Language>(() => read(languageKey) === "zh-CN" ? "zh-CN" : "en");
+  const [language, updateLanguage] = useState<Language>(readLanguage);
   const [theme, updateTheme] = useState<Theme>(readTheme);
   const [fontSize, updateFontSize] = useState<FontSize>(readFontSize);
   const [resolvedTheme, updateResolvedTheme] = useState<"light" | "dark">(() => document.documentElement.classList.contains("dark") ? "dark" : "light");

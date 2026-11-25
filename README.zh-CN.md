@@ -57,6 +57,8 @@ macOS 14+ 支持 Apple Silicon 和 Intel。请从 [Releases](https://github.com/
 后打开。首次设置展示版本化协议及外部集成，接受后必须安装 `~/.local/bin/stackharbor`
 和 `~/.agents/skills/stackharbor`。可选登录启动默认关闭，PATH 配置修改会先预览。
 已有非本应用管理的文件、目录或链接需要明确接受备份迁移，不会静默覆盖。
+协议、CLI、技能和 PATH 默认勾选且可取消。点击行内安装协议链接，可在弹窗中查看随系统
+首选或所选界面语言显示的完整协议；只有明确点击安装才会应用这些选择。
 
 共享用户引擎持有 macOS 工作区。`q`/Ctrl-C 仅离开 TUI；关闭终端或 App 仍会保留服务。
 使用 `stop` 或 `kill --root ROOT --yes` 明确停止指定范围。登录和重启电脑不会自动重放

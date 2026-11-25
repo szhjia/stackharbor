@@ -13,12 +13,13 @@
       check(await rejects('desktop_uninstall'), 'uninstall-before-agreement-refused');
       const agreement = await invoke('desktop_agreement');
       check(agreement.text.includes('MIT License') && agreement.text.includes('managed PATH') && agreement.publisher.includes('HengKe'), 'full-agreement-publisher-license-preview');
-      const options = {acceptAgreement: true, agreementHash: agreement.hash, autoStart: false, migrateConflicts: false, configurePath: true};
+      check(initial.path_targets?.bash.endsWith('/.profile') && initial.path_targets?.zsh.endsWith('/.zprofile'), 'native-preview-skips-dangling-bash-link');
+      const options = {acceptAgreement: true, agreementHash: agreement.hash, autoStart: false, migrateConflicts: false, pathTargets: initial.path_targets};
       check(await rejects('desktop_setup', {...options, acceptAgreement: false}), 'declined-agreement-refused');
       const conflict = await invoke('desktop_setup', options);
       check(!conflict.complete && conflict.conflicts.length > 0, 'unowned-cli-preserved-with-conflict');
       const installed = await invoke('desktop_setup', {...options, migrateConflicts: true});
-      check(installed.complete && installed.path_configured && installed.background.status === 'enabled' && !installed.autostart.enabled, 'mandatory-install-verified-default-login-off');
+      check(installed.complete && installed.path_blocks_written && installed.background.status === 'enabled' && !installed.autostart.enabled, 'mandatory-install-verified-default-login-off');
       check((await invoke('desktop_setup', options)).complete, 'setup-idempotent-resume');
       check((await invoke('desktop_set_autostart', {enabled: true})).autostart.enabled, 'login-enable-status');
       check(!(await invoke('desktop_set_autostart', {enabled: false})).autostart.enabled, 'login-disable-status');
@@ -39,6 +40,15 @@
       await invoke('desktop_unsubscribe', {id: subscription});
       window.__TAURI_INTERNALS__.unregisterCallback(first);
       checks.push('native-stream-unsubscribe');
+    } else if (__SMOKE_PHASE__ === 'repair') {
+      const status = await invoke('desktop_status');
+      check(status.path_targets?.bash.endsWith('/.bash_profile') && !status.path_blocks_written, 'new-bash-file-previewed');
+      const options = {acceptAgreement: true, agreementHash: status.agreement.hash, autoStart: false, migrateConflicts: false, pathTargets: status.path_targets};
+      const oldBash = status.path_targets.bash.slice(0, -'.bash_profile'.length) + '.profile';
+      const stale = await invoke('desktop_setup', {...options, pathTargets: {...status.path_targets, bash: oldBash}}).catch(error => String(error));
+      check(typeof stale === 'string' && stale.includes('Refresh the setup preview'), 'stale-preview-refused');
+      const repaired = await invoke('desktop_setup', options);
+      check(repaired.complete && repaired.path_blocks_written, 'repair-completes-after-switching-bash-profile');
     } else {
       const removed = await invoke('desktop_uninstall');
       check(!removed.complete && removed.background.status === 'not_registered' && !removed.autostart.enabled, 'idle-uninstall-unregisters-fixture-services');

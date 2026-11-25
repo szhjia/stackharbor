@@ -9,12 +9,14 @@ import { WorkspaceCatalogue } from "../desktop/WorkspaceCatalogue";
 import { desktop, type SetupStatus } from "../desktop/bridge";
 import { api } from "../api/client";
 import { Status } from "../components/Status";
+import { agreement, canonicalAgreementHash } from "./desktop-agreement-fixture";
 
 const status: SetupStatus = {
   complete: true, version: "0.9.2", bundle_id: "com.xahacktech.stackharbor",
   installed_path: "/Applications/StackHarbor.app", cli_path: "/home/user/.local/bin/stackharbor",
-  skill_path: "/home/user/.agents/skills/stackharbor", path_configured: true,
-  agreement: { version: "1", hash: "canonical-hash", accepted: true },
+  skill_path: "/home/user/.agents/skills/stackharbor", path_blocks_written: true,
+  path_targets: { bash: "/home/user/.bash_login", zsh: "/home/user/.zprofile" }, path_target_error: null,
+  agreement: { version: agreement.version, hash: agreement.hash, accepted: true },
   autostart: { enabled: true, status: "enabled" }, background: { status: "enabled" }, conflicts: [], issues: [],
 };
 
@@ -22,7 +24,7 @@ beforeEach(() => {
   localStorage.setItem("stackharbor.language", "zh-CN");
   window.__STACKHARBOR_DESKTOP__ = { namespace: "test" };
   vi.spyOn(desktop, "status").mockResolvedValue(status);
-  vi.spyOn(desktop, "agreement").mockResolvedValue({ version: "1", hash: "canonical-hash", publisher: "Publisher", text: "Full canonical agreement." });
+  vi.spyOn(desktop, "agreement").mockResolvedValue(agreement);
 });
 afterEach(() => { localStorage.clear(); delete window.__STACKHARBOR_DESKTOP__; });
 
@@ -34,8 +36,13 @@ function LanguageSwitch() {
 it("localizes preview metadata and preserved-file warnings without enabling installation", async () => {
   render(<PreferencesProvider><MemoryRouter initialEntries={["/desktop/setup-preview?state=conflict"]}><SetupPreview /></MemoryRouter></PreferencesProvider>);
   expect(await screen.findByText(/现有文件不由本应用管理，将予以保留。/)).toBeVisible();
-  expect(await screen.findByText("StackHarbor · 示例数据 · 版本 预览")).toBeVisible();
-  expect(screen.getByLabelText("安装协议中文说明")).not.toHaveTextContent("sample data");
+  expect(screen.queryByLabelText("完整安装协议")).not.toBeInTheDocument();
+  await userEvent.click(await screen.findByRole("button", { name: "安装协议" }));
+  const dialog = screen.getByRole("dialog", { name: "安装协议" });
+  expect(within(dialog).getByText("StackHarbor · 示例数据 · 版本 预览")).toBeVisible();
+  expect(within(dialog).getByLabelText("完整安装协议")).toHaveTextContent("仅供预览");
+  expect(within(dialog).getByLabelText("完整安装协议")).not.toHaveTextContent("PREVIEW ONLY");
+  await userEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
   expect(screen.getByRole("button", { name: "安装并验证集成" })).toBeDisabled();
 });
 
@@ -60,13 +67,32 @@ it("localizes installed desktop fields, actions and paused state and switches la
 
 it("localizes approval and setup copy while retaining the complete canonical agreement and its hash", async () => {
   vi.mocked(desktop.status).mockResolvedValue({ ...status, complete: false, background: { status: "requires_approval" }, agreement: { ...status.agreement, accepted: false } });
-  render(<PreferencesProvider><DesktopGate>Console</DesktopGate></PreferencesProvider>);
+  const setup = vi.spyOn(desktop, "setup").mockResolvedValue(status);
+  render(<PreferencesProvider><LanguageSwitch /><DesktopGate>Console</DesktopGate></PreferencesProvider>);
   expect(await screen.findByRole("heading", { name: "设置 StackHarbor" })).toBeVisible();
   expect(screen.getByText("需要系统授权")).toBeVisible();
-  expect(await screen.findByRole("checkbox", { name: "我接受此版本的安装协议。" })).not.toBeChecked();
-  expect(screen.getByRole("button", { name: "安装并验证集成" })).toBeDisabled();
-  expect(screen.getByText("canonical-hash")).toBeVisible();
-  expect(screen.getByLabelText("完整安装协议").textContent).toBe("Full canonical agreement.");
+  expect(await screen.findByRole("checkbox", { name: "我接受此版本的安装协议。" })).toBeChecked();
+  expect(screen.getByRole("button", { name: "安装并验证集成" })).toBeEnabled();
+  expect(screen.queryByLabelText("完整安装协议")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "安装协议" }));
+  let dialog = screen.getByRole("dialog", { name: "安装协议" });
+  expect(within(dialog).getByLabelText("完整安装协议").textContent).toBe(agreement.text_zh_cn);
+  expect(within(dialog).getByText(canonicalAgreementHash)).toBeVisible();
+  expect(within(dialog).getByText("/home/user/.bash_login")).toBeVisible();
+  expect(within(dialog).queryByText(agreement.text)).not.toBeInTheDocument();
+  expect(within(dialog).queryByText(/View the complete original agreement/)).not.toBeInTheDocument();
+  expect(within(dialog).getByLabelText("完整安装协议")).toHaveTextContent("明示或默示保证");
+  await userEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+  await userEvent.click(screen.getByRole("button", { name: "English" }));
+  await userEvent.click(screen.getByRole("button", { name: "installation agreement" }));
+  dialog = screen.getByRole("dialog", { name: "Installation agreement" });
+  expect(within(dialog).getByLabelText("Full installation agreement").textContent).toBe(agreement.text);
+  expect(within(dialog).queryByText(agreement.text_zh_cn)).not.toBeInTheDocument();
+  expect(within(dialog).getByText(canonicalAgreementHash)).toBeVisible();
+  await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+  await userEvent.click(screen.getByRole("button", { name: "中文" }));
+  await userEvent.click(screen.getByRole("button", { name: "安装并验证集成" }));
+  expect(setup).toHaveBeenCalledExactlyOnceWith({ acceptAgreement: true, agreementHash: canonicalAgreementHash, autoStart: true, migrateConflicts: false, pathTargets: status.path_targets });
 });
 
 it("localizes uninstall confirmation and known running-project refusal without weakening its guard", async () => {

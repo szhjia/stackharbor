@@ -3,7 +3,7 @@ import { useLocation } from "react-router";
 import { Panel } from "../components/Panel";
 import { Notice } from "../components/Notice";
 import { Button } from "../components/ui/button";
-import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter } from "../components/ui/dialog";
+import { Dialog, DialogTrigger, DialogClose, DialogContent, DialogTitle, DialogDescription, DialogFooter } from "../components/ui/dialog";
 import { usePreferences } from "../lib/preferences";
 import { desktop, isDesktop, type DesktopAgreement, type SetupOptions, type SetupStatus } from "./bridge";
 import { desktopMessage } from "./messages";
@@ -43,7 +43,8 @@ function StatusDetails({ status }: { status: SetupStatus }) {
       <dt>{t("Application")}</dt><dd>{status.installed_path || t("Not installed in Applications")} · {status.version === "preview" ? t("Preview") : status.version}</dd>
       <dt>{t("Command line")}</dt><dd><code>{status.cli_path}</code></dd>
       <dt>{t("Agent skill")}</dt><dd><code>{status.skill_path}</code></dd>
-      <dt>{t("Shell PATH")}</dt><dd>{t(status.path_configured ? "Configured" : "Not configured")}</dd>
+      <dt>{t("Managed PATH blocks")}</dt><dd>{t(status.path_blocks_written ? "Written" : "Not fully written")}</dd>
+      <dt>{t("PATH in a login shell")}</dt><dd>{t("Verify in a new login shell with")} <code>command -v stackharbor</code>.</dd>
       <dt>{t("Background engine")}</dt><dd>{desktopMessage(t, status.background.status)}</dd>
       <dt>{t("Login startup")}</dt><dd>{loginState}</dd>
     </dl>
@@ -64,27 +65,35 @@ export function SetupPanel({ status, onComplete, onRefresh, preview = false, onC
 }) {
   const { t, language } = usePreferences();
   const [agreement, setAgreement] = useState<DesktopAgreement>();
-  const [agreementAccepted, setAgreementAccepted] = useState(false);
-  const [cliAccepted, setCliAccepted] = useState(false);
-  const [skillAccepted, setSkillAccepted] = useState(false);
+  const [agreementOpen, setAgreementOpen] = useState(false);
+  const [agreementAccepted, setAgreementAccepted] = useState(true);
+  const [cliAccepted, setCliAccepted] = useState(true);
+  const [skillAccepted, setSkillAccepted] = useState(true);
   const [autoStart, setAutoStart] = useState(status.autostart.enabled);
-  const [configurePath, setConfigurePath] = useState(false);
+  const [configurePath, setConfigurePath] = useState(true);
   const [migrateConflicts, setMigrateConflicts] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [needsInspection, setNeedsInspection] = useState(false);
+  const pathTargets = configurePath ? status.path_targets : null;
+  const pathPreviewReady = !configurePath || !!pathTargets;
   useEffect(() => { setNeedsInspection(false); }, [status]);
   async function loadAgreement() {
     setError("");
-    try { setAgreement(preview ? previewAgreement : await desktop.agreement()); }
+    setAgreement(undefined);
+    try {
+      const next = preview ? previewAgreement : await desktop.agreement();
+      if (typeof next.text !== "string" || !next.text || typeof next.text_zh_cn !== "string" || !next.text_zh_cn) throw new Error("The complete installation agreement is unavailable.");
+      setAgreement(next);
+    }
     catch (e) { setError(errorText(e)); }
   }
   useEffect(() => { void loadAgreement(); }, [preview]);
   async function install() {
-    if (!agreement || !agreementAccepted || !cliAccepted || !skillAccepted || preview || busy || needsInspection) return;
+    if (!agreement || !agreementAccepted || !cliAccepted || !skillAccepted || !pathPreviewReady || preview || busy || needsInspection) return;
     setBusy(true);
     setError("");
-    const options: SetupOptions = { acceptAgreement: true, agreementHash: agreement.hash, autoStart, configurePath, migrateConflicts };
+    const options: SetupOptions = { acceptAgreement: true, agreementHash: agreement.hash, autoStart, pathTargets, migrateConflicts };
     try { onComplete(await desktop.setup(options)); }
     catch (e) { setNeedsInspection(true); setError(errorText(e)); }
     finally { setBusy(false); }
@@ -96,22 +105,40 @@ export function SetupPanel({ status, onComplete, onRefresh, preview = false, onC
     <StatusDetails status={status} />
     {statusError ? <Notice title={t("Status could not be refreshed")} danger><p>{desktopMessage(t, statusError)}</p><p>{t("The displayed status is the last verified result.")}</p></Notice> : null}
     {agreement ? <>
-      <div><h2>{t("Installation agreement")}</h2><p>{preview ? t("StackHarbor · sample data") : agreement.publisher} · {t("Version {version}", { version: preview ? t("Preview") : agreement.version })}</p>
-        {language === "zh-CN" ? <>
-          <pre className="desktop-agreement" tabIndex={0} aria-label={t("Installation agreement summary")}>{t("Desktop agreement summary", { publisher: preview ? t("StackHarbor · sample data") : agreement.publisher, cliPath: status.cli_path, skillPath: status.skill_path })}</pre>
-          <details><summary>{t("View the complete original agreement")}</summary><pre className="desktop-agreement" tabIndex={0} aria-label={t("Full installation agreement")}>{agreement.text}</pre></details>
-        </> : <pre className="desktop-agreement" tabIndex={0} aria-label={t("Full installation agreement")}>{agreement.text}</pre>}
-        <p className="caption">{t("Agreement hash:")} <code>{agreement.hash}</code></p></div>
-      <label className="desktop-check"><input type="checkbox" checked={agreementAccepted} disabled={busy} onChange={e => setAgreementAccepted(e.target.checked)} />{t("I accept this version of the installation agreement.")}</label>
+      <div className="desktop-check">
+        <input id="desktop-agreement-accept" aria-label={t("I accept this version of the installation agreement.")} type="checkbox" checked={agreementAccepted} disabled={busy} onChange={e => setAgreementAccepted(e.target.checked)} />
+        <span><label htmlFor="desktop-agreement-accept">{t("I accept this version of the ")}</label><Dialog open={agreementOpen} onOpenChange={setAgreementOpen}>
+          <DialogTrigger asChild><Button variant="link" className="desktop-agreement-link">{t("installation agreement")}</Button></DialogTrigger>
+          <DialogContent className="desktop-agreement-dialog" showCloseButton={false}>
+            <DialogTitle>{t("Installation agreement")}</DialogTitle>
+            <DialogDescription>
+              {preview ? t("StackHarbor · sample data") : agreement.publisher} · {t("Version {version}", { version: preview ? t("Preview") : agreement.version })}
+              {pathTargets && <span className="block break-all">{t("Bash PATH file for this installation")} <code>{pathTargets.bash}</code></span>}
+            </DialogDescription>
+            <pre className="desktop-agreement" tabIndex={0} aria-label={t("Full installation agreement")}>{language === "zh-CN" ? agreement.text_zh_cn : agreement.text}</pre>
+            <p className="caption">{t("Agreement hash:")} <code>{agreement.hash}</code></p>
+            <DialogFooter><DialogClose asChild><Button variant="outline">{t("Close")}</Button></DialogClose></DialogFooter>
+          </DialogContent>
+        </Dialog>{language === "zh-CN" ? "。" : "."}</span>
+      </div>
       <label className="desktop-check"><input type="checkbox" checked={cliAccepted} disabled={busy} onChange={e => setCliAccepted(e.target.checked)} /><span>{t("Install the required CLI at")} <code>{status.cli_path}</code>.</span></label>
       <label className="desktop-check"><input type="checkbox" checked={skillAccepted} disabled={busy} onChange={e => setSkillAccepted(e.target.checked)} /><span>{t("Install the required skill at")} <code>{status.skill_path}</code> {t("and supported Codex / Claude compatibility links.")}</span></label>
-      <label className="desktop-check"><input type="checkbox" checked={configurePath} disabled={busy} onChange={e => setConfigurePath(e.target.checked)} />{t("Add the reversible managed PATH block shown in the agreement to the detected shell configuration.")}</label>
+      <label className="desktop-check"><input type="checkbox" checked={configurePath} disabled={busy} onChange={e => setConfigurePath(e.target.checked)} />{t("Add the reversible managed PATH block shown in the agreement to the detected shell configuration. Bash keeps using its existing login profile.")}</label>
+      {configurePath && (pathTargets
+        ? <dl className="desktop-facts" aria-label={t("PATH files for this installation")}>
+            <dt>{t("Bash PATH file")}</dt><dd><code>{pathTargets.bash}</code></dd>
+            <dt>{t("Zsh PATH file")}</dt><dd><code>{pathTargets.zsh}</code></dd>
+          </dl>
+        : <Notice title={t("PATH files could not be previewed")} danger>
+            {status.path_target_error ? <p>{desktopMessage(t, status.path_target_error)}</p> : null}
+            <p>{t("Refresh the setup status or clear the PATH option to continue.")}</p>
+          </Notice>)}
       <label className="desktop-check"><input type="checkbox" checked={autoStart} disabled={busy} onChange={e => setAutoStart(e.target.checked)} />{t("Start StackHarbor at login (optional). Projects are never started automatically.")}</label>
       {status.conflicts.length ? <label className="desktop-check"><input type="checkbox" checked={migrateConflicts} disabled={busy} onChange={e => setMigrateConflicts(e.target.checked)} />{t("Back up and migrate the conflicting entries listed above.")}</label> : null}
     </> : <Button variant="outline" disabled={busy} onClick={() => void loadAgreement()}>{t("Load full agreement")}</Button>}
     {error ? <Notice title={t("Setup needs attention")} danger><p>{desktopMessage(t, error)} {t("Check the actual status before trying setup again.")}</p></Notice> : null}
     <div className="desktop-actions">
-      <Button disabled={preview || busy || needsInspection || !agreement || !agreementAccepted || !cliAccepted || !skillAccepted} onClick={() => void install()}>{t(busy ? "Verifying integrations…" : "Install and verify integrations")}</Button>
+      <Button disabled={preview || busy || needsInspection || !agreement || !agreementAccepted || !cliAccepted || !skillAccepted || !pathPreviewReady} onClick={() => void install()}>{t(busy ? "Verifying integrations…" : "Install and verify integrations")}</Button>
       <Button variant="outline" disabled={preview || busy} onClick={onRefresh}>{t("Check actual status")}</Button>
       {onCancel ? <Button variant="ghost" disabled={busy} onClick={onCancel}>{t("Cancel repair")}</Button> : null}
     </div>
@@ -160,6 +187,7 @@ export function DesktopSettings() {
 
 const previewAgreement: DesktopAgreement = {
   version: "preview", hash: "preview-only-not-an-installation-agreement", publisher: "StackHarbor · sample data",
+  text_zh_cn: "仅供预览\n\n真实桌面应用在执行任何外部写入前，会从已安装的应用包加载完整的版本化安装协议。\n\n必需命令行程序：~/.local/bin/stackharbor\n必需完整技能：~/.agents/skills/stackharbor\n安装前会列出兼容链接。\n\n可选 shell 配置预览：\n# >>> StackHarbor managed PATH >>>\nexport PATH=\"$HOME/.local/bin:$PATH\"\n# <<< StackHarbor managed PATH <<<\n\n真实协议包含检测到的 shell 路径、文件归属与备份规则、发布者和声明。",
   text: "PREVIEW ONLY\n\nThe real desktop app loads the complete versioned agreement from its installed bundle before any external writes.\n\nRequired CLI: ~/.local/bin/stackharbor\nRequired canonical skill: ~/.agents/skills/stackharbor\nCompatibility links are disclosed before installation.\n\nOptional shell configuration preview:\n# >>> StackHarbor managed PATH >>>\nexport PATH=\"$HOME/.local/bin:$PATH\"\n# <<< StackHarbor managed PATH <<<\n\nThe real agreement includes detected shell paths, ownership and backup rules, publisher and notices.",
 };
 export function SetupPreview() {
@@ -170,7 +198,8 @@ export function SetupPreview() {
   const previewStates = { new: "New installation", conflict: "Existing files", approval: "Approval pending", disabled: "Background disabled", complete: "Setup complete" };
   const status: SetupStatus = {
     complete: state === "complete", version: "preview", bundle_id: "com.xahacktech.stackharbor", installed_path: "/Applications/StackHarbor.app",
-    cli_path: "~/.local/bin/stackharbor", skill_path: "~/.agents/skills/stackharbor", path_configured: state === "complete",
+    cli_path: "~/.local/bin/stackharbor", skill_path: "~/.agents/skills/stackharbor", path_blocks_written: state === "complete",
+    path_targets: { bash: "~/.profile", zsh: "~/.zprofile" }, path_target_error: null,
     agreement: { version: "preview", hash: previewAgreement.hash, accepted: state === "complete" },
     autostart: { enabled: false, status: "off" }, background: { status: state === "approval" ? "requiresApproval" : state === "disabled" ? "disabled" : "enabled" },
     conflicts: state === "conflict" ? [{ path: "~/.local/bin/stackharbor", reason: "An existing unmanaged file would be preserved." }] : [], issues: [],

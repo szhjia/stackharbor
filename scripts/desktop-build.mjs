@@ -7,6 +7,19 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 export const expectedTeam = "28CG45X4J3";
 export const expectedPublisher = "Xi'an HengKe InfoTech Co.,Ltd";
+export const macEngineSigningIdentifier = "com.xahacktech.stackharbor.cli";
+
+export function signMacApplication(application, identity, run) {
+  const cli = join(application, "Contents/MacOS/stackharbor");
+  const signing = ["--force", "--sign", identity, identity === "-" ? "--timestamp=none" : "--timestamp"];
+  const codesign = "/usr/bin/codesign";
+  // The linker and bundler can derive different identifiers from successive
+  // binaries. launchd records this identifier when it registers the agent.
+  run(codesign, [...signing, "--identifier", macEngineSigningIdentifier, "--options", "runtime", cli]);
+  run(codesign, [...signing, "--preserve-metadata=identifier,entitlements,flags,runtime", application]);
+  run(codesign, ["--verify", "--deep", "--strict", application]);
+  run(codesign, ["--verify", "--strict", "--test-requirement", `=identifier "${macEngineSigningIdentifier}"`, cli]);
+}
 
 export function macOSInstallerName(productName, version, target) {
   // Match Tauri's DMG architecture names and the public release validator.
@@ -125,17 +138,16 @@ export async function buildDesktop() {
   // Build the app once. Re-bundling it after stapling can replace the exact
   // notarized bundle, so the final DMG is made from this stapled app directly.
   const buildArgs = ["run", "tauri", "--", "build", "--ci", "--target", target];
-  if (release && process.platform === "darwin") buildArgs.push("--bundles", "app");
-  run("npm", buildArgs, join(root, "desktop"), release && process.platform === "darwin" ? signingOnlyEnvironment(env) : env);
+  if (process.platform === "darwin") buildArgs.push("--bundles", "app");
+  run("npm", buildArgs, join(root, "desktop"), process.platform === "darwin" ? signingOnlyEnvironment(env) : env);
   let installers = [];
   if (process.platform === "darwin") {
     const application = join(bundle, "macos/StackHarbor.app");
-    run("/usr/bin/codesign", ["--verify", "--deep", "--strict", application]);
-    run("/usr/bin/codesign", ["--verify", "--strict", join(application, "Contents/MacOS/stackharbor")]);
-    if (release) {
-      record("sign-app");
-      const temporary = mkdtempSync(join(tmpdir(), "stackharbor-notary-"));
-      try {
+    signMacApplication(application, env.APPLE_SIGNING_IDENTITY, run);
+    const temporary = mkdtempSync(join(tmpdir(), "stackharbor-image-"));
+    try {
+      if (release) {
+        record("sign-app");
         const archive = join(temporary, "StackHarbor.app.zip");
         run("/usr/bin/ditto", ["-c", "-k", "--keepParent", application, archive]);
         await notarize(archive, "app"); record("notarize-app-zip");
@@ -143,21 +155,24 @@ export async function buildDesktop() {
         run("/usr/bin/codesign", ["--verify", "--deep", "--strict", application]);
         run("xcrun", ["stapler", "validate", application]);
         run("/usr/sbin/spctl", ["--assess", "--type", "execute", "--verbose=2", application]); record("verify-app");
-        const staging = join(temporary, "image"); mkdirSync(staging);
-        run("/usr/bin/ditto", [application, join(staging, "StackHarbor.app")]);
-        symlinkSync("/Applications", join(staging, "Applications"));
-        const dmgDirectory = join(bundle, "dmg"); mkdirSync(dmgDirectory, {recursive: true});
-        const dmg = join(dmgDirectory, macOSInstallerName(config.productName, metadata.version, target));
-        run("/usr/bin/hdiutil", ["create", "-volname", "StackHarbor", "-srcfolder", staging, "-ov", "-format", "UDZO", dmg]); record("create-dmg-from-stapled-app");
+      }
+      const staging = join(temporary, "image"); mkdirSync(staging, {recursive: true});
+      run("/usr/bin/ditto", [application, join(staging, "StackHarbor.app")]);
+      symlinkSync("/Applications", join(staging, "Applications"));
+      const dmgDirectory = join(bundle, "dmg"); mkdirSync(dmgDirectory, {recursive: true});
+      const dmg = join(dmgDirectory, macOSInstallerName(config.productName, metadata.version, target));
+      run("/usr/bin/hdiutil", ["create", "-volname", "StackHarbor", "-srcfolder", staging, dmg, "-ov", "-format", "UDZO"]);
+      if (release) {
+        record("create-dmg-from-stapled-app");
         run("/usr/bin/codesign", ["--force", "--sign", env.APPLE_SIGNING_IDENTITY, "--timestamp", dmg]); record("sign-dmg");
         await notarize(dmg, "dmg"); record("notarize-dmg");
         run("xcrun", ["stapler", "staple", dmg]); record("staple-dmg");
         run("/usr/bin/codesign", ["--verify", "--strict", dmg]);
         run("xcrun", ["stapler", "validate", dmg]);
         run("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", dmg]); record("verify-dmg");
-        installers = [dmg];
-      } finally { rmSync(temporary, {recursive: true, force: true}); }
-    }
+      }
+      installers = [dmg];
+    } finally { rmSync(temporary, {recursive: true, force: true}); }
   }
   if (!installers.length) {
     for (const directory of readdirSync(bundle, {withFileTypes: true}).filter(entry => entry.isDirectory())) {

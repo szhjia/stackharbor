@@ -29,7 +29,12 @@ export interface DesktopAgreement {
   version: string;
   hash: string;
   text: string;
+  text_zh_cn: string;
   publisher: string;
+}
+export interface PathTargets {
+  bash: string;
+  zsh: string;
 }
 export interface SetupStatus {
   complete: boolean;
@@ -38,7 +43,9 @@ export interface SetupStatus {
   installed_path: string;
   cli_path: string;
   skill_path: string;
-  path_configured: boolean;
+  path_blocks_written: boolean;
+  path_targets: PathTargets | null;
+  path_target_error: string | null;
   agreement: { version: string; hash: string; accepted: boolean };
   autostart: { enabled: boolean; status: string };
   background: { status: string };
@@ -50,7 +57,7 @@ export interface SetupOptions {
   agreementHash: string;
   autoStart: boolean;
   migrateConflicts: boolean;
-  configurePath: boolean;
+  pathTargets: PathTargets | null;
 }
 export const desktop = {
   status: () => withDeadline(nativeInvoke<SetupStatus>("desktop_status")),

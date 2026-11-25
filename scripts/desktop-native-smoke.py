@@ -23,6 +23,19 @@ def run(command, **kwargs):
     return subprocess.run(command, check=True, capture_output=True, text=True, timeout=30, **kwargs)
 
 
+def bash_profile_state(home):
+    return run(
+        ['/bin/bash', '--login', '-c', '''
+printf '%s %s\n' "$STACKHARBOR_ORIGINAL_PROFILE" "${USER_FIXTURE:-untouched}"
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) printf '%s' managed ;;
+    *) printf '%s' original ;;
+esac
+'''],
+        env={'HOME': str(home), 'PATH': '/usr/bin:/bin'},
+    ).stdout
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, default=Path('desktop/target/debug/bundle/macos/StackHarbor.app'))
@@ -49,6 +62,17 @@ def main():
             directory.chmod(0o700)
         original_cli = home / '.local/bin/stackharbor'
         original_cli.write_text('fixture user-owned CLI\n')
+        bash_profile = home / '.profile'
+        original_profile = 'export STACKHARBOR_ORIGINAL_PROFILE=loaded\n'
+        user_profile_edit = 'export USER_FIXTURE=preserve\n'
+        bash_profile.write_text(original_profile)
+        dangling = home / '.bash_login'
+        dangling.symlink_to(home / 'missing-profile')
+        replacement = home / '.bash_profile'
+        replacement_profile = 'export STACKHARBOR_ORIGINAL_PROFILE=switched\nreturn\n'
+        install_manifest = home / 'Library/Application Support/com.xahacktech.stackharbor/install.json'
+        skill = home / '.agents/skills/stackharbor'
+        assert bash_profile_state(home) == 'loaded untouched\noriginal'
         project = root / 'project'
         project.mkdir(mode=0o700)
         record = project / 'stackharbor.yaml'
@@ -67,7 +91,7 @@ def main():
             if engine.poll() is not None or time.monotonic() > deadline:
                 raise AssertionError('isolated engine readiness failed: ' + result.stderr)
             time.sleep(0.05)
-        for phase in ['install', 'uninstall']:
+        for phase in ['install', 'repair', 'uninstall']:
             config = root / 'smoke.json'
             config.write_text(json.dumps({'token': secrets.token_hex(32), 'phase': phase}))
             config.chmod(0o600)
@@ -102,29 +126,45 @@ def main():
                 assert forwarded, 'fixture did not request the second namespace'
                 assert str(root / 'namespace-two') in result['window_namespaces'].values(), 'existing native process did not forward the second namespace'
                 assert original_cli.is_symlink(), 'required CLI symlink absent'
-                skill = home / '.agents/skills/stackharbor'
                 assert (skill / 'SKILL.md').is_file() and (skill / 'references/installation.md').is_file(), 'full skill absent'
                 assert (home / '.codex/skills/stackharbor').is_symlink()
                 assert (home / '.claude/skills/stackharbor').is_symlink()
-                for shell in ['.zprofile', '.bash_profile']:
+                assert not replacement.exists(), 'install shadowed the original Bash profile'
+                assert bash_profile_state(home) == 'loaded untouched\nmanaged'
+                for shell in ['.zprofile', bash_profile.name]:
                     profile = home / shell
                     assert profile.read_text().count('# >>> StackHarbor managed PATH >>>') == 1
                     with profile.open('a') as stream:
-                        stream.write('export USER_FIXTURE=preserve\n')
+                        stream.write(user_profile_edit)
+                # Move Bash startup to a different profile and remove the old managed block.
+                bash_profile.write_text(original_profile + user_profile_edit)
+                replacement.write_text(replacement_profile)
+            elif phase == 'repair':
+                manifest = json.loads(install_manifest.read_text())
+                assert '.profile' not in manifest['artifacts'], 'obsolete Bash integration is still tracked'
+                assert bash_profile.read_text() == original_profile + user_profile_edit
+                assert replacement.read_text().count('# >>> StackHarbor managed PATH >>>') == 1
+                assert bash_profile_state(home) == 'switched untouched\noriginal', 'repair changed Bash startup behavior'
+                for artifact in manifest['artifacts'].values():
+                    artifact.pop('path_file_created', None)
+                    artifact.pop('path_separator_added', None)
+                install_manifest.write_text(json.dumps(manifest))
                 with (skill / 'SKILL.md').open('a') as stream:
                     stream.write('\nfixture-user-edit-preserve\n')
         assert not original_cli.exists() and not original_cli.is_symlink(), 'owned CLI was not removed'
         assert (home / '.agents/skills/stackharbor/SKILL.md').read_text().endswith('fixture-user-edit-preserve\n'), 'modified skill was removed'
-        for shell in ['.zprofile', '.bash_profile']:
-            text = (home / shell).read_text()
-            assert 'USER_FIXTURE=preserve' in text and 'StackHarbor managed PATH' not in text, 'shell uninstall removed user edits'
+        assert (home / '.zprofile').read_text() == user_profile_edit, 'shell uninstall removed user edits'
+        assert dangling.is_symlink() and not dangling.exists(), 'dangling Bash profile was changed'
+        assert replacement.read_text() == replacement_profile
+        assert bash_profile.read_text() == original_profile + user_profile_edit
+        assert bash_profile_state(home) == 'switched untouched\noriginal'
         backups = home / 'Library/Application Support/com.xahacktech.stackharbor/backups'
         assert any(path.is_file() and path.read_text() == 'fixture user-owned CLI\n' for path in backups.iterdir()), 'migration backup was lost'
         assert record.read_text() == '# fixture project must remain unchanged\n', 'project files were changed'
         engine.wait(timeout=10)
         assert engine.returncode == 0, 'idle uninstall did not stop the fixture engine cleanly'
         evidence['ok'] = True
-        evidence['checks'] = ['signed-bundle-resources', 'real-wkwebview-native-invoke', 'real-private-engine-http-sse', 'per-window-namespace', 'launchservices-new-instance-forwarding', 'shell-exit-preserves-engine', 'resumable-required-install', 'unchanged-owned-uninstall', 'modified-user-data-preserved']
+        evidence['checks'] = ['signed-bundle-resources', 'real-wkwebview-native-invoke', 'real-private-engine-http-sse', 'per-window-namespace', 'launchservices-new-instance-forwarding', 'shell-exit-preserves-engine', 'resumable-required-install', 'unchanged-owned-uninstall', 'modified-user-data-preserved', 'bash-login-profile-preserved', 'early-return-keeps-login-path-unchanged', 'legacy-manifest-uninstall']
     except Exception as error:
         evidence['error'] = str(error)
         evidence['fixture'] = str(root)

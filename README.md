@@ -53,7 +53,10 @@ On macOS 14+ (Apple Silicon or Intel), install the signed/notarized DMG from
 and installs the matching CLI in `~/.local/bin` and full agent skill in
 `~/.agents/skills` after accepting the versioned agreement. Login startup is
 optional and defaults off. Existing unowned entries require an explicit backed-up
-migration; PATH changes are previewed before application.
+migration; PATH changes are previewed before application. Agreement, CLI, skill
+and PATH choices start selected and remain editable. The inline agreement link
+opens its complete text in the system-preferred or selected interface language;
+only the explicit installation action applies the choices.
 
 A shared user engine owns macOS sessions. App/terminal/TUI exit leaves services
 running; `q`/Ctrl-C detaches. Explicit `stop` or `kill --root ROOT --yes` stops the

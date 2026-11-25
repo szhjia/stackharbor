@@ -5,11 +5,13 @@ import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "../App";
 import { api } from "../api/client";
-import { desktop, type DesktopAgreement, type SetupStatus } from "../desktop/bridge";
-import { DesktopGate, DesktopSettings, SetupPreview } from "../desktop/Setup";
+import { desktop, type SetupStatus } from "../desktop/bridge";
+import { DesktopGate, DesktopSettings, SetupPanel, SetupPreview } from "../desktop/Setup";
 
-const agreement: DesktopAgreement = { version: "1", hash: "signed-agreement-hash", publisher: "Publisher", text: "Full agreement text.\nCLI and skill are mandatory.\n# managed PATH preview\nexport PATH=\"$HOME/.local/bin:$PATH\"" };
-const initial: SetupStatus = { complete: false, version: "1", bundle_id: "com.xahacktech.stackharbor", installed_path: "/Applications/StackHarbor.app", cli_path: "/home/user/.local/bin/stackharbor", skill_path: "/home/user/.agents/skills/stackharbor", path_configured: false, agreement: { version: "1", hash: agreement.hash, accepted: false }, autostart: { enabled: false, status: "off" }, background: { status: "enabled" }, conflicts: [], issues: [] };
+import { agreement, canonicalAgreementHash } from "./desktop-agreement-fixture";
+
+const pathTargets = { bash: "/home/user/.profile", zsh: "/home/user/.zprofile" };
+const initial: SetupStatus = { complete: false, version: "1", bundle_id: "com.xahacktech.stackharbor", installed_path: "/Applications/StackHarbor.app", cli_path: "/home/user/.local/bin/stackharbor", skill_path: "/home/user/.agents/skills/stackharbor", path_blocks_written: false, path_targets: pathTargets, path_target_error: null, agreement: { version: "1", hash: agreement.hash, accepted: false }, autostart: { enabled: false, status: "off" }, background: { status: "enabled" }, conflicts: [], issues: [] };
 const completed: SetupStatus = { ...initial, complete: true, agreement: { ...initial.agreement, accepted: true } };
 beforeEach(() => {
   window.__STACKHARBOR_DESKTOP__ = { namespace: "test" };
@@ -18,22 +20,35 @@ beforeEach(() => {
 });
 afterEach(() => { delete window.__STACKHARBOR_DESKTOP__; });
 async function acknowledge() {
-  await userEvent.click(await screen.findByRole("checkbox", { name: "I accept this version of the installation agreement." }));
-  await userEvent.click(screen.getByRole("checkbox", { name: /Install the required CLI/ }));
-  await userEvent.click(screen.getByRole("checkbox", { name: /Install the required skill/ }));
+  for (const name of ["I accept this version of the installation agreement.", /Install the required CLI/, /Install the required skill/]) {
+    const checkbox = await screen.findByRole("checkbox", { name });
+    if (!(checkbox instanceof HTMLInputElement)) throw new Error("Expected a native checkbox");
+    if (!checkbox.checked) await userEvent.click(checkbox);
+  }
 }
 
 it("keeps the console gated until real setup verifies required integrations", async () => {
   const setup = vi.spyOn(desktop, "setup").mockResolvedValueOnce({ ...initial, issues: ["Skill verification failed"] }).mockResolvedValueOnce(completed);
   render(<DesktopGate><p>Verified console</p></DesktopGate>);
   expect(screen.queryByText("Verified console")).not.toBeInTheDocument();
-  expect(await screen.findByLabelText("Full installation agreement")).toHaveTextContent("Full agreement text.");
-  expect(screen.getByLabelText("Full installation agreement").textContent).toBe(agreement.text);
-  expect(screen.getByRole("button", { name: "Install and verify integrations" })).toBeDisabled();
+  await acknowledge();
+  expect(screen.queryByLabelText("Full installation agreement")).not.toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.queryByText(agreement.hash)).not.toBeInTheDocument();
+  expect(agreement.hash).toBe(canonicalAgreementHash);
+  expect(screen.getByRole("button", { name: "Install and verify integrations" })).toBeEnabled();
+  expect(setup).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "installation agreement" }));
+  const dialog = screen.getByRole("dialog", { name: "Installation agreement" });
+  expect(within(dialog).getByLabelText("Full installation agreement").textContent).toBe(agreement.text);
+  expect(within(dialog).getByText(canonicalAgreementHash)).toBeVisible();
+  expect(within(dialog).getByText(pathTargets.bash)).toBeVisible();
+  expect(within(dialog).queryByText(agreement.text_zh_cn)).not.toBeInTheDocument();
+  await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
   expect(screen.getByRole("checkbox", { name: /Start StackHarbor at login/ })).not.toBeChecked();
   await acknowledge();
   await userEvent.click(screen.getByRole("button", { name: "Install and verify integrations" }));
-  expect(setup).toHaveBeenCalledWith({ acceptAgreement: true, agreementHash: agreement.hash, autoStart: false, migrateConflicts: false, configurePath: false });
+  expect(setup).toHaveBeenCalledWith({ acceptAgreement: true, agreementHash: agreement.hash, autoStart: false, migrateConflicts: false, pathTargets });
   expect(await screen.findByText("Skill verification failed")).toBeVisible();
   expect(screen.queryByText("Verified console")).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Install and verify integrations" }));
@@ -51,9 +66,8 @@ it("shows actual approval, disabled background and ownership conflicts with an e
   expect(migration).not.toBeChecked();
   await acknowledge();
   await userEvent.click(migration);
-  await userEvent.click(screen.getByRole("checkbox", { name: /Add the reversible managed PATH block/ }));
   await userEvent.click(screen.getByRole("button", { name: "Install and verify integrations" }));
-  expect(setup).toHaveBeenCalledWith(expect.objectContaining({ migrateConflicts: true, configurePath: true, autoStart: false }));
+  expect(setup).toHaveBeenCalledWith(expect.objectContaining({ migrateConflicts: true, pathTargets, autoStart: false }));
 });
 
 it("does not claim successful installation after a lost native response and allows status inspection", async () => {
@@ -132,4 +146,134 @@ it("requires explicit uninstall confirmation and displays a running-project refu
   await waitFor(() => expect(uninstall).toHaveBeenCalledTimes(1));
   expect(await screen.findByText(/Stop running projects explicitly first/)).toBeVisible();
   expect(screen.getByRole("dialog", { name: "Remove StackHarbor integrations?" })).toBeVisible();
+});
+
+it("starts with editable required choices and PATH selected while preserving actual login status", async () => {
+  const setup = vi.spyOn(desktop, "setup").mockResolvedValue(completed);
+  render(<SetupPanel status={{ ...initial, autostart: { enabled: true, status: "enabled" }, conflicts: [{ path: initial.cli_path, reason: "Unowned" }] }} onComplete={() => {}} onRefresh={() => {}} />);
+  const required = await Promise.all(
+    ["I accept this version of the installation agreement.", /Install the required CLI/, /Install the required skill/]
+      .map(name => screen.findByRole("checkbox", { name })),
+  );
+  const install = screen.getByRole("button", { name: "Install and verify integrations" });
+  const path = screen.getByRole("checkbox", { name: /Add the reversible managed PATH block/ });
+  for (const checkbox of [...required, path]) expect(checkbox).toBeChecked();
+  const pathPreview = screen.getByLabelText("PATH files for this installation");
+  expect(within(pathPreview).getByText(pathTargets.bash)).toBeVisible();
+  expect(within(pathPreview).getByText(pathTargets.zsh)).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /Start StackHarbor at login/ })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /Back up and migrate/ })).not.toBeChecked();
+  for (const checkbox of required) {
+    await userEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    expect(install).toBeDisabled();
+    await userEvent.click(install);
+    expect(setup).not.toHaveBeenCalled();
+    await userEvent.click(checkbox);
+    expect(install).toBeEnabled();
+  }
+  await userEvent.click(path);
+  expect(screen.queryByText(pathTargets.bash)).not.toBeInTheDocument();
+  expect(install).toBeEnabled();
+  await userEvent.click(install);
+  expect(setup).toHaveBeenCalledExactlyOnceWith({ acceptAgreement: true, agreementHash: canonicalAgreementHash, autoStart: true, migrateConflicts: false, pathTargets: null });
+});
+
+it("distinguishes a written PATH block from login shell effectiveness", async () => {
+  render(<SetupPanel status={{ ...initial, path_blocks_written: true }} onComplete={() => {}} onRefresh={() => {}} />);
+  await screen.findByLabelText("PATH files for this installation");
+  expect(screen.getByText("Written", { exact: true })).toBeVisible();
+  expect(screen.getByText("PATH in a login shell")).toBeVisible();
+  const checkCommand = screen.getByText("command -v stackharbor");
+  expect(checkCommand).toBeVisible();
+  expect(checkCommand.parentElement).toHaveTextContent("Verify in a new login shell with");
+});
+
+it("requires a refreshed PATH preview after the native write target changes", async () => {
+  const nextTargets = { ...pathTargets, bash: "/home/user/.bash_profile" };
+  const message = "Shell PATH files changed. Refresh the setup preview before installing.";
+  const setup = vi.spyOn(desktop, "setup").mockRejectedValueOnce(message).mockResolvedValueOnce(completed);
+  vi.mocked(desktop.status).mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, path_targets: nextTargets });
+  render(<DesktopGate>Console</DesktopGate>);
+  const install = await screen.findByRole("button", { name: "Install and verify integrations" });
+  await screen.findByText(pathTargets.bash);
+  await userEvent.click(install);
+  expect(await screen.findByText(new RegExp(message.split(".")[0]))).toBeVisible();
+  expect(install).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Check actual status" }));
+  expect(await screen.findByText(nextTargets.bash)).toBeVisible();
+  await userEvent.click(install);
+  expect(setup).toHaveBeenNthCalledWith(1, expect.objectContaining({ pathTargets }));
+  expect(setup).toHaveBeenNthCalledWith(2, expect.objectContaining({ pathTargets: nextTargets }));
+});
+
+it("allows installing the required integrations after clearing an unavailable PATH option", async () => {
+  const setup = vi.spyOn(desktop, "setup").mockResolvedValue(completed);
+  render(<SetupPanel status={{ ...initial, path_targets: null, path_target_error: "Unsafe shell profile: /home/user/.bash_login" }} onComplete={() => {}} onRefresh={() => {}} />);
+  const path = await screen.findByRole("checkbox", { name: /Add the reversible managed PATH block/ });
+  expect(path).toBeChecked();
+  expect(screen.getByText("Unsafe shell profile: /home/user/.bash_login")).toBeVisible();
+  const install = screen.getByRole("button", { name: "Install and verify integrations" });
+  expect(install).toBeDisabled();
+  await userEvent.click(path);
+  expect(install).toBeEnabled();
+  await userEvent.click(install);
+  expect(setup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pathTargets: null }));
+});
+
+it("opens the public agreement dialog by keyboard, traps focus and returns it without accepting or installing", async () => {
+  const user = userEvent.setup();
+  const setup = vi.spyOn(desktop, "setup");
+  render(<DesktopGate>Console</DesktopGate>);
+  const checkbox = await screen.findByRole("checkbox", { name: "I accept this version of the installation agreement." });
+  await user.click(checkbox);
+  const link = screen.getByRole("button", { name: "installation agreement" });
+  link.focus();
+  await user.keyboard("{Enter}");
+  const dialog = screen.getByRole("dialog", { name: "Installation agreement" });
+  const body = within(dialog).getByLabelText("Full installation agreement");
+  const close = within(dialog).getByRole("button", { name: "Close" });
+  await waitFor(() => expect(body).toHaveFocus());
+  await user.tab();
+  expect(close).toHaveFocus();
+  await user.tab();
+  expect(body).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(close).toHaveFocus();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(link).toHaveFocus());
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(checkbox).not.toBeChecked();
+  await user.keyboard(" ");
+  expect(screen.getByRole("dialog", { name: "Installation agreement" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Close" }));
+  expect(checkbox).not.toBeChecked();
+  expect(setup).not.toHaveBeenCalled();
+});
+
+it("cancels repair without writing system integrations", async () => {
+  vi.mocked(desktop.status).mockResolvedValue(completed);
+  const setup = vi.spyOn(desktop, "setup");
+  render(<DesktopGate><DesktopSettings /></DesktopGate>);
+  await userEvent.click(await screen.findByRole("button", { name: "Repair integrations" }));
+  await acknowledge();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel repair" }));
+  expect(screen.queryByRole("heading", { name: "Repair desktop integrations" })).not.toBeInTheDocument();
+  expect(setup).not.toHaveBeenCalled();
+});
+
+it("refuses an incomplete localized agreement without substituting the other language", async () => {
+  const incomplete = { ...agreement };
+  Reflect.deleteProperty(incomplete, "text_zh_cn");
+  vi.mocked(desktop.agreement).mockResolvedValue(incomplete);
+  const setup = vi.spyOn(desktop, "setup");
+  render(<DesktopGate>Console</DesktopGate>);
+  expect(await screen.findByText(/The complete installation agreement is unavailable/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "installation agreement" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Install and verify integrations" })).toBeDisabled();
+  expect(setup).not.toHaveBeenCalled();
+  vi.mocked(desktop.agreement).mockResolvedValue(agreement);
+  await userEvent.click(screen.getByRole("button", { name: "Load full agreement" }));
+  expect(await screen.findByRole("button", { name: "installation agreement" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Install and verify integrations" })).toBeEnabled();
 });

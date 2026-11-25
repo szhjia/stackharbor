@@ -1,5 +1,6 @@
 //! A deliberately narrow HTTP client. No HTTP listener or arbitrary filesystem API
 //! is exposed to a WebView; each connection verifies the engine's Unix peer.
+use crate::install::{self, Layout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +9,8 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{FileTypeExt, MetadataExt},
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
             net::UnixStream,
         },
     },
@@ -20,6 +22,8 @@ use std::{
 const MAX_HEADERS: usize = 32 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 pub const MAX_EVENT: usize = 1024 * 1024;
+const MAX_REGISTRATION_SUBMISSIONS: u8 = 2;
+const REGISTRATION_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Endpoint {
     pub socket_path: PathBuf,
@@ -41,7 +45,56 @@ pub struct Event {
 }
 #[derive(Default)]
 pub struct Engine {
-    endpoint: Mutex<Option<Endpoint>>,
+    connection: Mutex<EngineConnection>,
+}
+#[derive(Default)]
+struct EngineConnection {
+    endpoint: Option<Endpoint>,
+    registration_submissions: u8,
+    registration_retry_at: Option<Instant>,
+}
+impl EngineConnection {
+    fn start(
+        &mut self,
+        start: impl Fn() -> Result<String, String>,
+        refresh: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<String, String> {
+        let failure = match start() {
+            Err(error)
+                if self.registration_submissions < MAX_REGISTRATION_SUBMISSIONS
+                    && self.registration_retry_at.is_none_or(|at| Instant::now() >= at)
+                    && matches!(
+                        error.as_str(),
+                        "engine startup timed out"
+                            | "background engine is unavailable; open StackHarbor and complete setup or enable its background item in System Settings"
+                    ) =>
+            {
+                error
+            }
+            result => return result,
+        };
+        match refresh() {
+            Ok(false) => Err(failure),
+            Ok(true) => {
+                self.registration_submissions += 1;
+                let result = start();
+                if result.is_ok() {
+                    self.registration_submissions = MAX_REGISTRATION_SUBMISSIONS;
+                } else {
+                    // ServiceManagement may report enabled while launchd is
+                    // still enforcing the previous executable's constraint.
+                    self.registration_retry_at = Some(Instant::now() + REGISTRATION_RETRY_DELAY);
+                }
+                result
+            }
+            Err(error) => {
+                self.registration_retry_at = Some(Instant::now() + REGISTRATION_RETRY_DELAY);
+                Err(format!(
+                    "Could not refresh the background engine registration: {error}"
+                ))
+            }
+        }
+    }
 }
 
 pub fn validate_path(method: &str, path: &str) -> Result<(), String> {
@@ -140,34 +193,42 @@ fn connect(endpoint: &Endpoint) -> Result<UnixStream, String> {
         .map_err(|e| e.to_string())?;
     Ok(stream)
 }
+fn clean_path(path: &Path) -> PathBuf {
+    let mut cleaned = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => (),
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            part => cleaned.push(part),
+        }
+    }
+    cleaned
+}
+
+fn default_runtime(cache: &Path) -> PathBuf {
+    clean_path(&cache.join("stackharbor/engine-run"))
+}
+
+fn needs_temporary_runtime(runtime: &Path) -> bool {
+    runtime.join("engine.sock").as_os_str().as_bytes().len() >= 100
+}
+
 fn runtime_path(
     cache: &Path,
     override_path: Option<&Path>,
     temporary: &Path,
     uid: u32,
 ) -> Result<PathBuf, String> {
-    fn clean(path: &Path) -> PathBuf {
-        let mut cleaned = PathBuf::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::CurDir => (),
-                std::path::Component::ParentDir => {
-                    cleaned.pop();
-                }
-                part => cleaned.push(part),
-            }
-        }
-        cleaned
-    }
     if let Some(path) = override_path {
         if !path.is_absolute() {
             return Err("Engine runtime directory must be absolute".into());
         }
-        return Ok(clean(path));
+        return Ok(clean_path(path));
     }
-    let base = clean(&cache.join("stackharbor/engine-run"));
-    use std::os::unix::ffi::OsStrExt;
-    if base.join("engine.sock").as_os_str().as_bytes().len() >= 100 {
+    let base = default_runtime(cache);
+    if needs_temporary_runtime(&base) {
         let temporary = fs::canonicalize(temporary).map_err(|e| e.to_string())?;
         let digest = Sha256::digest(base.as_os_str().as_bytes());
         let suffix = digest[..6]
@@ -178,10 +239,80 @@ fn runtime_path(
     }
     Ok(base)
 }
+
+const RUNTIME_ENVIRONMENT: [&str; 3] = [
+    "HOME",
+    "STACKHARBOR_ENGINE_RUNTIME_DIR",
+    "STACKHARBOR_ENGINE_STATE_DIR",
+];
+
+fn registration_runtime(app_home: &Path, account_home: &Path) -> Option<PathBuf> {
+    let runtime = default_runtime(&account_home.join("Library/Caches"));
+    // For long paths Go uses the agent's temporary directory, which need not
+    // be the desktop process's TMPDIR. Never open a guessed lock there.
+    (app_home == account_home && account_home.is_absolute() && !needs_temporary_runtime(&runtime))
+        .then_some(runtime)
+}
+
+fn account_home(uid: libc::uid_t) -> Option<PathBuf> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0; 16 * 1024];
+    let mut result = std::ptr::null_mut();
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    let directory = unsafe { entry.assume_init().pw_dir };
+    if directory.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(directory) }.to_bytes();
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+// Refuse an already spawned job, including one started with a previous
+// environment. Environment sections can also contain service-local overrides.
+fn idle_managed_job(output: &str) -> bool {
+    let lines: Vec<_> = output.lines().collect();
+    lines.contains(&"\tstate = not running")
+        && lines.contains(&"\tactive count = 0")
+        && lines.contains(&"\tmanaged_by = com.apple.xpc.ServiceManagement")
+        && lines.contains(&"\tprogram identifier = Contents/MacOS/stackharbor (mode: 2)")
+        && lines.iter().any(|line| {
+            line.strip_prefix("\tparent bundle identifier = ") == Some(install::BUNDLE_ID)
+        })
+        && lines.windows(5).any(|section| {
+            section
+                == [
+                    "\targuments = {",
+                    "\t\tstackharbor",
+                    "\t\tengine",
+                    "\t\tserve",
+                    "\t}",
+                ]
+        })
+        && !lines.iter().any(|line| {
+            line.starts_with("\tpid = ")
+                || RUNTIME_ENVIRONMENT.iter().any(|key| {
+                    line.trim_start()
+                        .split_once(" => ")
+                        .is_some_and(|(name, _)| name == *key)
+                })
+        })
+}
 impl Engine {
-    pub fn endpoint(&self, binary: &Path) -> Result<Endpoint, String> {
-        let mut cached = self.endpoint.lock().map_err(|e| e.to_string())?;
-        if let Some(endpoint) = cached.as_ref() {
+    fn endpoint(&self, layout: &Layout) -> Result<Endpoint, String> {
+        let binary = install::binary(layout)?;
+        let mut connection = self.connection.lock().map_err(|e| e.to_string())?;
+        if let Some(endpoint) = connection.endpoint.as_ref() {
             if process_matches(endpoint) {
                 return Ok(endpoint.clone());
             }
@@ -193,10 +324,21 @@ impl Engine {
         } else {
             action
         };
-        let output = crate::install::command(
-            binary,
-            &["engine", action, "--json"],
-            Duration::from_secs(20),
+        let output = connection.start(
+            || {
+                install::command(
+                    &binary,
+                    &["engine", action, "--json"],
+                    Duration::from_secs(20),
+                )
+            },
+            || {
+                if action == "ensure" {
+                    install::refresh_engine_registration(layout)
+                } else {
+                    Ok(false)
+                }
+            },
         )?;
         let endpoint: Endpoint =
             serde_json::from_str(&output).map_err(|e| format!("Invalid engine readiness: {e}"))?;
@@ -216,12 +358,15 @@ impl Engine {
         {
             return Err(format!("Running engine is incompatible. Preserve sessions and use the cached CLI at {} to stop them before upgrading.", binary.display()));
         }
-        *cached = Some(endpoint.clone());
+        connection.endpoint = Some(endpoint.clone());
         Ok(endpoint)
     }
     /// Read-only endpoint lookup, used for upgrade/uninstall. Never registers or
     /// kickstarts an engine merely to inspect whether it is idle.
     pub fn existing() -> Result<Option<Endpoint>, String> {
+        Self::existing_in(&Self::runtime_directory()?)
+    }
+    fn runtime_directory() -> Result<PathBuf, String> {
         let override_path = std::env::var_os("STACKHARBOR_ENGINE_RUNTIME_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -229,13 +374,87 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        let runtime = runtime_path(
+        runtime_path(
             &crate::protocol::cache_dir()?,
             override_path.as_deref(),
             &temporary,
             unsafe { libc::getuid() },
-        )?;
-        Self::existing_in(&runtime)
+        )
+    }
+    pub fn idle_registration_lock(home: &Path) -> Result<Option<(fs::File, bool)>, String> {
+        if RUNTIME_ENVIRONMENT[1..]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        {
+            return Ok(None);
+        }
+        let uid = unsafe { libc::getuid() };
+        let Some(runtime) =
+            account_home(uid).and_then(|account| registration_runtime(home, &account))
+        else {
+            return Ok(None);
+        };
+        let launchctl = Path::new("/bin/launchctl");
+        for key in RUNTIME_ENVIRONMENT {
+            if !install::command(launchctl, &["getenv", key], Duration::from_secs(2))?.is_empty() {
+                return Ok(None);
+            }
+        }
+        let Some(lock) = Self::idle_registration_lock_in(&runtime)? else {
+            return Ok(None);
+        };
+        let domain = format!("gui/{uid}");
+        let job = format!("{domain}/{}", install::AGENT_LABEL);
+        let result = install::command_output(launchctl, &["print", &job], Duration::from_secs(2))?;
+        if result.status.success() && idle_managed_job(&String::from_utf8_lossy(&result.stdout)) {
+            return Ok(Some((lock, false)));
+        }
+        // A nonzero exit can also mean that the GUI domain is inaccessible.
+        // Require launchctl's specific reply for this missing service.
+        if result.status.code() == Some(113)
+            && String::from_utf8_lossy(&result.stderr).lines().any(|line| {
+                line == format!(
+                    "Could not find service \"{}\" in domain for user gui: {uid}",
+                    install::AGENT_LABEL
+                )
+            })
+        {
+            return Ok(Some((lock, true)));
+        }
+        Ok(None)
+    }
+    fn idle_registration_lock_in(runtime: &Path) -> Result<Option<fs::File>, String> {
+        let runtime = crate::private::directory(runtime)?;
+        // The Go engine holds this same lock from before publication of its
+        // socket through shutdown, including during concurrent CLI startup.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(runtime.join("engine.lock"))
+            .map_err(|e| e.to_string())?;
+        let metadata = lock.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err("Unsafe engine lock; preserved the existing registration".into());
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error.to_string())
+            };
+        }
+        if Self::existing_in(&runtime)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(lock))
     }
     fn existing_in(runtime: &Path) -> Result<Option<Endpoint>, String> {
         let runtime = match fs::canonicalize(runtime) {
@@ -322,25 +541,25 @@ impl Engine {
     }
     pub fn request(
         &self,
-        binary: &Path,
+        layout: &Layout,
         namespace: &str,
         method: &str,
         path: &str,
         body: Option<&str>,
     ) -> Result<Response, String> {
         validate_path(method, path)?;
-        self.internal(binary, namespace, method, path, body)
+        self.internal(layout, namespace, method, path, body)
     }
     pub fn internal(
         &self,
-        binary: &Path,
+        layout: &Layout,
         namespace: &str,
         method: &str,
         path: &str,
         body: Option<&str>,
     ) -> Result<Response, String> {
         request_stream(
-            connect(&self.endpoint(binary)?)?,
+            connect(&self.endpoint(layout)?)?,
             method,
             path,
             body,
@@ -350,13 +569,13 @@ impl Engine {
     }
     pub fn subscribe(
         &self,
-        binary: &Path,
+        layout: &Layout,
         namespace: &str,
         path: &str,
     ) -> Result<HttpBody, String> {
         validate_path("GET", path)?;
         let body = request_stream(
-            connect(&self.endpoint(binary)?)?,
+            connect(&self.endpoint(layout)?)?,
             "GET",
             path,
             None,
@@ -631,6 +850,186 @@ impl HttpBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn upgrade_refreshes_a_failed_agent_registration_once_then_retries() {
+        let mut connection = EngineConnection::default();
+        let calls = Cell::new(0);
+        let refreshed = Cell::new(false);
+        let result = connection
+            .start(
+                || {
+                    calls.set(calls.get() + 1);
+                    if refreshed.get() {
+                        Ok("new engine identity".into())
+                    } else {
+                        Err("engine startup timed out".into())
+                    }
+                },
+                || {
+                    assert_eq!(calls.get(), 1);
+                    refreshed.set(true);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(result, "new engine identity");
+        assert_eq!(calls.get(), 2);
+        assert!(connection
+            .start(
+                || Err("engine startup timed out".into()),
+                || panic!("do not resubmit twice"),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn upgrade_leaves_incompatible_or_busy_engine_registrations_alone() {
+        let mut connection = EngineConnection::default();
+        assert!(connection
+            .start(
+                || Err("Running engine uses another version".into()),
+                || panic!("an incompatible live engine must not be interrupted"),
+            )
+            .is_err());
+        assert!(connection
+            .start(|| Err("engine startup timed out".into()), || Ok(false))
+            .is_err());
+        assert_eq!(connection.registration_submissions, 0);
+    }
+
+    #[test]
+    fn upgrade_registration_can_retry_a_transient_failure_in_the_same_app() {
+        let mut connection = EngineConnection::default();
+        let failed_start = || Err("engine startup timed out".into());
+        assert!(connection
+            .start(failed_start, || Err("registration failed".into()))
+            .unwrap_err()
+            .contains("registration failed"));
+        assert!(connection
+            .start(failed_start, || panic!("wait before retrying"))
+            .is_err());
+        connection.registration_retry_at = Some(Instant::now());
+        let repaired = Cell::new(false);
+        assert!(connection
+            .start(
+                || {
+                    if repaired.get() {
+                        Ok("engine identity".into())
+                    } else {
+                        failed_start()
+                    }
+                },
+                || {
+                    repaired.set(true);
+                    Ok(true)
+                }
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn upgrade_retries_a_reported_registration_when_launchd_cannot_start_the_engine() {
+        let mut connection = EngineConnection::default();
+        let start = || Err("engine startup timed out".into());
+        assert!(connection.start(start, || Ok(true)).is_err());
+        assert_eq!(connection.registration_submissions, 1);
+        assert!(connection
+            .start(start, || panic!("wait before submitting again"))
+            .is_err());
+        connection.registration_retry_at = Some(Instant::now());
+        assert!(connection.start(start, || Ok(true)).is_err());
+        assert_eq!(connection.registration_submissions, 2);
+        connection.registration_retry_at = Some(Instant::now());
+        assert!(connection
+            .start(start, || panic!("do not keep replacing the registration"))
+            .is_err());
+    }
+
+    #[test]
+    fn upgrade_cannot_refresh_while_engine_owns_its_startup_lock() {
+        let runtime = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stackharbor-upgrade-lock-{}", std::process::id()));
+        let lock = Engine::idle_registration_lock_in(&runtime)
+            .unwrap()
+            .unwrap();
+        assert!(Engine::idle_registration_lock_in(&runtime)
+            .unwrap()
+            .is_none());
+        let removal_callback = lock.try_clone().unwrap();
+        drop(lock);
+        assert!(Engine::idle_registration_lock_in(&runtime)
+            .unwrap()
+            .is_none());
+        drop(removal_callback);
+        assert!(Engine::idle_registration_lock_in(&runtime)
+            .unwrap()
+            .is_some());
+        fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    #[test]
+    fn upgrade_does_not_take_the_desktops_lock_when_launchd_uses_another_tmpdir() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "stackharbor-upgrade-tmpdirs-{}",
+            std::process::id()
+        ));
+        let app_tmp = crate::private::directory(&root.join("app")).unwrap();
+        let launchd_tmp = crate::private::directory(&root.join("launchd")).unwrap();
+        let home = root.join("long-home-".repeat(10));
+        let cache = home.join("Library/Caches");
+        let uid = unsafe { libc::getuid() };
+        let app_runtime = runtime_path(&cache, None, &app_tmp, uid).unwrap();
+        let actual_runtime = runtime_path(&cache, None, &launchd_tmp, uid).unwrap();
+        assert_ne!(app_runtime, actual_runtime);
+        let engine = Engine::idle_registration_lock_in(&actual_runtime)
+            .unwrap()
+            .unwrap();
+        assert!(Engine::idle_registration_lock_in(&app_runtime)
+            .unwrap()
+            .is_some());
+        assert!(registration_runtime(&home, &home).is_none());
+        assert!(
+            registration_runtime(Path::new("/Users/other"), Path::new("/Users/test")).is_none()
+        );
+        assert_eq!(
+            registration_runtime(Path::new("/Users/test"), Path::new("/Users/test")),
+            Some(PathBuf::from(
+                "/Users/test/Library/Caches/stackharbor/engine-run"
+            ))
+        );
+        drop(engine);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upgrade_refuses_running_agent_and_service_local_runtime_overrides() {
+        let idle = concat!(
+            "\tstate = not running\n",
+            "\tactive count = 0\n",
+            "\tmanaged_by = com.apple.xpc.ServiceManagement\n",
+            "\tprogram identifier = Contents/MacOS/stackharbor (mode: 2)\n",
+            "\tparent bundle identifier = com.xahacktech.stackharbor\n",
+            "\targuments = {\n\t\tstackharbor\n\t\tengine\n\t\tserve\n\t}\n",
+        );
+        assert!(idle_managed_job(idle));
+        assert!(!idle_managed_job(&idle.replace("not running", "running")));
+        assert!(!idle_managed_job(&format!("{idle}\tpid = 42\n")));
+        assert!(!idle_managed_job(&idle.replace(
+            "\t\tserve",
+            "\t\tserve\n\t\t--runtime-dir=/tmp/other"
+        )));
+        assert!(!idle_managed_job(&format!(
+            "{idle}\tinherited environment = {{\n\t\tSTACKHARBOR_ENGINE_RUNTIME_DIR => /tmp/another-engine\n\t}}"
+        )));
+        assert!(!idle_managed_job(
+            &idle.replace("ServiceManagement", "other")
+        ));
+    }
+
     fn response(raw: Vec<u8>) -> Result<HttpBody, String> {
         let (client, mut server) = UnixStream::pair().unwrap();
         std::thread::spawn(move || {

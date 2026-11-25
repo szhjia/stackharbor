@@ -208,6 +208,8 @@
   --settings-control-width: 240px;
   --desktop-setup-width: 860px;
   --desktop-agreement-height: 320px;
+  --desktop-agreement-dialog-max-width: 48rem;
+  --desktop-agreement-dialog-content-max-height: min(60dvh, 36rem);
   --settings-row-min-height: 80px;
   --leading-body: var(--leading-sm);
   --log-max-height: 480px;

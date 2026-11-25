@@ -1,10 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {fingerprintInputs, macOSInstallerName, notarizationAuthorization, safeNotary, signingOnlyEnvironment, validateMacPublisher} from '../scripts/desktop-build.mjs';
+import {execFileSync} from 'node:child_process';
+import {copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fingerprintInputs, macEngineSigningIdentifier, macOSInstallerName, notarizationAuthorization, safeNotary, signingOnlyEnvironment, signMacApplication, validateMacPublisher} from '../scripts/desktop-build.mjs';
 test('public macOS installer names match the native release architecture convention', () => {
   assert.equal(macOSInstallerName('StackHarbor', '1.2.3', 'aarch64-apple-darwin'), 'StackHarbor_1.2.3_aarch64.dmg');
   assert.equal(macOSInstallerName('StackHarbor', '1.2.3', 'x86_64-apple-darwin'), 'StackHarbor_1.2.3_x64.dmg');
   assert.throws(() => macOSInstallerName('StackHarbor', '1.2.3', 'x86_64-unknown-linux-gnu'), /Unsupported macOS installer target/);
+});
+test('macOS upgrades retain the designated engine identifier across different input signatures', {skip: process.platform !== 'darwin'}, () => {
+  const root = mkdtempSync(join(tmpdir(), 'stackharbor-signing-upgrade-'));
+  const run = (command, args) => execFileSync(command, args, {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']});
+  try {
+    for (const [generation, result] of [['old', 0], ['new', 1]]) {
+      const app = join(root, generation, 'StackHarbor.app');
+      const macOS = join(app, 'Contents', 'MacOS');
+      mkdirSync(macOS, {recursive: true});
+      writeFileSync(join(app, 'Contents', 'Info.plist'), `<?xml version="1.0"?><plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.xahacktech.stackharbor</string>
+<key>CFBundleExecutable</key><string>stackharbor-desktop</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>`);
+      const cli = join(macOS, 'stackharbor');
+      execFileSync('/usr/bin/xcrun', ['clang', '-x', 'c', '-o', cli, '-'], {input: `int main(void) { return ${result}; }`});
+      copyFileSync(cli, join(macOS, 'stackharbor-desktop'));
+      run('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', `fixture.${generation}`, cli]);
+      signMacApplication(app, '-', run);
+      const requirement = `=identifier "${macEngineSigningIdentifier}"`;
+      run('/usr/bin/codesign', ['--verify', '--strict', '--test-requirement', requirement, cli]);
+    }
+  } finally {
+    rmSync(root, {recursive: true, force: true});
+  }
 });
 const identity = "Developer ID Application: Xi'an HengKe InfoTech Co.,Ltd (28CG45X4J3)";
 test('existing explicit Keychain profile takes priority without exporting secrets', () => {

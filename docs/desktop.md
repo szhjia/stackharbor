@@ -12,12 +12,23 @@ to `/Applications` or `~/Applications` before opening it. Setup cannot run from 
 mounted DMG. Public builds must pass signing and notarization verification;
 internal ad-hoc builds are test artifacts and do not establish that release gate.
 
-First launch shows the versioned agreement and the external integrations before
-writing them. Setup requires both the matching CLI in `~/.local/bin/stackharbor`
+First launch offers the complete versioned agreement through an inline link that
+opens a dialog in the system-preferred or selected interface language. Agreement,
+required CLI/skill and reversible PATH installation start selected and can be
+changed before the explicit Install action; opening the dialog writes nothing.
+The canonical English agreement, version/hash and native acceptance check remain
+unchanged. Setup requires both the matching CLI in `~/.local/bin/stackharbor`
 and the full skill in `~/.agents/skills/stackharbor`. Detected Codex/Claude
 compatibility locations link to that canonical skill. Login startup is optional
-and defaults **off**. PATH changes are previewed as a reversible managed shell
-block. Existing unowned files, directories and dangling symlinks are conflicts;
+and defaults **off**. Setup shows the actual shell files before applying the
+reversible PATH block. Bash follows its existing login profile in startup order
+(`~/.bash_profile`, `~/.bash_login`, `~/.profile`). When none exists, setup creates
+`~/.bash_profile` and uninstall removes it if it still contains only the managed
+block. A dangling Bash profile link is left in place and Bash's next available
+profile is considered. Setup verifies the written blocks by inspecting files.
+Run `command -v stackharbor` in a new login shell to verify the effective PATH
+and compare the output with the CLI path in setup. Existing unowned integration
+files, directories and dangling symlinks are conflicts;
 only an explicitly accepted, backed-up migration may replace them. A partially
 completed setup records its stage and can be repaired; success requires verified
 CLI and skill integrations.
@@ -97,6 +108,11 @@ An upgrade switches engines only after explicit stop or verified idle. If Finder
 replaces the app while an incompatible engine is running, retain its old cached
 client recovery route and close its projects explicitly; do not terminate a
 shared engine to make a new bundle connect.
+
+macOS packages give the engine CLI a stable signing identifier. If an installed,
+approved LaunchAgent cannot start after an update, the desktop app can refresh
+its app and agent registrations once and retry. The engine's runtime lock
+prevents refreshing while an engine is starting or running.
 
 Use the app's explicit uninstall action after stopping projects. It removes only
 owned, unmodified integrations, preserving project YAML and default user history.

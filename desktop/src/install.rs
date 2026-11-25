@@ -1,6 +1,8 @@
 //! Resumable, per-user integration. The manifest is written before each mutation;
 //! removal checks the exact recorded bytes/target before touching an artifact.
 use crate::protocol::BUILD_VERSION;
+#[path = "agreement_zh.rs"]
+mod agreement_zh;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +14,7 @@ use std::{
         unix::fs::{symlink, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,12 +24,18 @@ const TEAM: &str = "28CG45X4J3";
 const PUBLISHER: &str = "Xi'an HengKe InfoTech Co.,Ltd";
 const AGREEMENT_VERSION: &str = "2026-11-14";
 const PATH_BLOCK: &str = "# >>> StackHarbor managed PATH >>>\ncase \":$PATH:\" in\n  *\":$HOME/.local/bin:\"*) ;;\n  *) export PATH=\"$HOME/.local/bin:$PATH\" ;;\nesac\n# <<< StackHarbor managed PATH <<<\n";
+const BASH_LOGIN_PROFILES: [&str; 3] = [".bash_profile", ".bash_login", ".profile"];
+const MAX_SHELL_PROFILE_SIZE: u64 = 2 * 1024 * 1024;
+const PATH_MARKER: &str = "StackHarbor managed PATH";
+const PATH_TARGETS_CHANGED: &str =
+    "Shell PATH files changed. Refresh the setup preview before installing.";
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Serialize)]
 pub struct Agreement {
     version: &'static str,
     hash: String,
     text: String,
+    text_zh_cn: String,
     publisher: &'static str,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -58,12 +66,19 @@ pub struct SetupStatus {
     installed_path: String,
     cli_path: String,
     skill_path: String,
-    path_configured: bool,
+    path_blocks_written: bool,
+    path_targets: Option<PathTargets>,
+    path_target_error: Option<String>,
     agreement: AgreementState,
     autostart: ServiceState,
     background: BackgroundState,
     conflicts: Vec<Conflict>,
     issues: Vec<String>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PathTargets {
+    bash: PathBuf,
+    zsh: PathBuf,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Artifact {
@@ -76,6 +91,10 @@ struct Artifact {
     backup: Option<PathBuf>,
     #[serde(default)]
     applied: bool,
+    #[serde(default)]
+    path_file_created: bool,
+    #[serde(default)]
+    path_separator_added: bool,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Manifest {
@@ -93,6 +112,8 @@ struct Manifest {
     previous: Option<PathBuf>,
     #[serde(default)]
     complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine_registration_refresh: Option<PathBuf>,
 }
 #[derive(Clone)]
 pub struct Layout {
@@ -205,20 +226,32 @@ The original MIT license and all bundled third-party notices are available in th
     Agreement {
         version: AGREEMENT_VERSION,
         hash: hash(text.as_bytes()),
+        text_zh_cn: agreement_zh::text(
+            AGREEMENT_VERSION,
+            PUBLISHER,
+            TEAM,
+            AGENT_LABEL,
+            BUNDLE_ID,
+            PATH_BLOCK,
+        ),
         text,
         publisher: PUBLISHER,
     }
 }
 
 extern "C" {
-    fn stackharbor_service(operation: i32) -> *mut libc::c_char;
+    fn stackharbor_service(operation: i32, lock_fd: i32) -> *mut libc::c_char;
 }
 pub fn service(operation: i32) -> Result<String, String> {
+    service_with_lock(operation, None)
+}
+fn service_with_lock(operation: i32, lock: Option<&fs::File>) -> Result<String, String> {
     #[cfg(debug_assertions)]
     if let Some(status) = crate::native::smoke_service(operation) {
         return Ok(status);
     }
-    let pointer = unsafe { stackharbor_service(operation) };
+    let lock_fd = lock.map_or(-1, AsRawFd::as_raw_fd);
+    let pointer = unsafe { stackharbor_service(operation, lock_fd) };
     if pointer.is_null() {
         return Err("ServiceManagement returned no status".into());
     }
@@ -234,6 +267,19 @@ pub fn service(operation: i32) -> Result<String, String> {
 /// A bounded, timed process invocation used only with native-selected binaries
 /// and fixed argument vocabularies. The UI cannot select a command or path.
 pub fn command(program: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let output = command_output(program, args, timeout)?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr))
+}
+
+pub(crate) fn command_output(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -272,10 +318,11 @@ pub fn command(program: &Path, args: &[&str], timeout: Duration) -> Result<Strin
     if out.len() > 256 * 1024 || err.len() > 256 * 1024 {
         return Err("Native helper output exceeded limit".into());
     }
-    if !status?.success() {
-        return Err(String::from_utf8_lossy(&err).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned() + &String::from_utf8_lossy(&err))
+    Ok(Output {
+        status: status?,
+        stdout: out,
+        stderr: err,
+    })
 }
 fn existing_owned_parent(path: &Path) -> Result<(), String> {
     let mut current = PathBuf::new();
@@ -354,7 +401,7 @@ fn fingerprint(path: &Path, kind: &str) -> Result<String, String> {
             .to_string_lossy()
             .into_owned()),
         "tree" if st.is_dir() => tree_hash(path),
-        "path" if st.is_file() && st.len() < 2 * 1024 * 1024 => {
+        "path" if st.is_file() && st.len() < MAX_SHELL_PROFILE_SIZE => {
             let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
             if text.matches(PATH_BLOCK).count() == 1 {
                 Ok(hash(PATH_BLOCK.as_bytes()))
@@ -461,6 +508,181 @@ pub fn binary(layout: &Layout) -> Result<PathBuf, String> {
     }
     verify_binary(layout, &candidate)?;
     Ok(candidate)
+}
+pub fn refresh_engine_registration(layout: &Layout) -> Result<bool, String> {
+    reconcile_engine_registration(layout, false)
+}
+
+pub fn status_with_engine_recovery(layout: &Layout) -> Result<SetupStatus, String> {
+    let recovery = reconcile_engine_registration(layout, true);
+    let mut result = status(layout)?;
+    if !result.complete {
+        if let Err(error) = recovery {
+            result.issues.push(format!(
+                "Could not resume background engine registration: {error}"
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn reconcile_engine_registration(layout: &Layout, resume_only: bool) -> Result<bool, String> {
+    if !layout.installed()
+        || resume_only
+            && layout.manifest()?.engine_registration_refresh.as_ref() != Some(&layout.bundle)
+    {
+        return Ok(false);
+    }
+    let _guard = INSTALL_LOCK.lock().map_err(|e| e.to_string())?;
+    let _lock = lock(layout)?;
+    let mut manifest = layout.manifest()?;
+    if !manifest.complete
+        || manifest.installed_version != BUILD_VERSION
+        || manifest.accepted_at == 0
+        || !manifest.agreement.accepted
+        || manifest.agreement.version != AGREEMENT_VERSION
+        || manifest.agreement.hash != agreement().hash
+    {
+        return Ok(false);
+    }
+    let pending = manifest.engine_registration_refresh.as_ref() == Some(&layout.bundle);
+    if !pending && (resume_only || manifest.engine_registration_refresh.is_some()) {
+        return Ok(false);
+    }
+    repair_engine_registration(
+        pending,
+        resume_only,
+        &mut MacEngineRegistration {
+            layout,
+            manifest: &mut manifest,
+        },
+    )
+}
+
+trait EngineRegistration {
+    type Lock;
+    fn status(&mut self) -> Result<String, String>;
+    fn idle_lock(&mut self) -> Result<Option<(Self::Lock, bool)>, String>;
+    fn set_pending(&mut self, pending: bool) -> Result<(), String>;
+    fn unregister(&mut self, lock: &Self::Lock) -> Result<String, String>;
+    fn refresh_bundle(&mut self) -> Result<(), String>;
+    fn register(&mut self) -> Result<String, String>;
+}
+
+fn repair_engine_registration(
+    pending: bool,
+    resume_only: bool,
+    ops: &mut impl EngineRegistration,
+) -> Result<bool, String> {
+    let eligible = |status: &str| match status {
+        "enabled" => !resume_only,
+        "not_registered" => pending,
+        _ => false,
+    };
+    let status = ops.status()?;
+    if !eligible(&status) {
+        if pending && status == "requires_approval" {
+            ops.set_pending(false)?;
+        }
+        return Ok(false);
+    }
+    let Some((idle_lock, job_absent)) = ops.idle_lock()? else {
+        return Ok(false);
+    };
+    // A timed-out unregister may have completed between the status read and
+    // acquiring its lease. Use the current status under that lease.
+    let status = ops.status()?;
+    if !eligible(&status) {
+        if pending && status == "requires_approval" {
+            ops.set_pending(false)?;
+        }
+        return Ok(false);
+    }
+    if status == "enabled" {
+        ops.set_pending(true)?;
+        if ops.unregister(&idle_lock)? != "unregistered_for_refresh" {
+            // No removal was started. Keep a user-side change to the service.
+            ops.set_pending(false)?;
+            return Ok(false);
+        }
+    } else if !job_absent {
+        // On recovery we no longer have a completion callback. Verify that
+        // launchd has finished removing the old job before re-registering.
+        return Ok(false);
+    }
+    if ops.status()? == "requires_approval" {
+        ops.set_pending(false)?;
+        return Ok(false);
+    }
+    // Refresh the bundle after unregister completes. Otherwise ServiceManagement
+    // can resubmit the previous bundle's executable signing constraint.
+    ops.refresh_bundle()?;
+    let status = ops.status()?;
+    let status = if status == "not_registered" {
+        ops.register()?
+    } else {
+        status
+    };
+    match status.as_str() {
+        "enabled" | "requires_approval" => ops.set_pending(false)?,
+        _ => {
+            return Err(format!(
+                "Could not restore the background service ({status})"
+            ))
+        }
+    }
+    Ok(status == "enabled")
+}
+
+const LAUNCH_SERVICES_REGISTRAR: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+struct MacEngineRegistration<'a> {
+    layout: &'a Layout,
+    manifest: &'a mut Manifest,
+}
+
+impl EngineRegistration for MacEngineRegistration<'_> {
+    type Lock = fs::File;
+
+    fn status(&mut self) -> Result<String, String> {
+        service(0)
+    }
+
+    fn idle_lock(&mut self) -> Result<Option<(fs::File, bool)>, String> {
+        verify_binary(self.layout, &self.layout.bundled_binary())?;
+        if !Path::new(LAUNCH_SERVICES_REGISTRAR).is_file() || self.layout.bundle.to_str().is_none()
+        {
+            return Err("Cannot refresh Launch Services for the installed bundle".into());
+        }
+        crate::engine::Engine::idle_registration_lock(&self.layout.home)
+    }
+
+    fn set_pending(&mut self, pending: bool) -> Result<(), String> {
+        self.manifest.engine_registration_refresh = pending.then(|| self.layout.bundle.clone());
+        self.layout.save(self.manifest)
+    }
+
+    fn unregister(&mut self, lock: &fs::File) -> Result<String, String> {
+        service_with_lock(3, Some(lock))
+    }
+
+    fn refresh_bundle(&mut self) -> Result<(), String> {
+        let bundle = self
+            .layout
+            .bundle
+            .to_str()
+            .ok_or("Invalid application path")?;
+        command(
+            Path::new(LAUNCH_SERVICES_REGISTRAR),
+            &["-f", bundle],
+            Duration::from_secs(5),
+        )?;
+        Ok(())
+    }
+
+    fn register(&mut self) -> Result<String, String> {
+        service(4)
+    }
 }
 fn verify_binary(layout: &Layout, path: &Path) -> Result<(), String> {
     type Identity = (u64, u64, u64, i64, i64, i64, i64);
@@ -576,10 +798,78 @@ fn compatibility(layout: &Layout) -> Vec<(String, PathBuf)> {
         })
         .collect()
 }
+fn bash_login_profile(layout: &Layout) -> Result<&'static str, String> {
+    let mut unused = None;
+    for name in BASH_LOGIN_PROFILES {
+        let path = layout.home.join(name);
+        match fs::symlink_metadata(&path) {
+            // A dangling link is ignored by Bash but still occupies its name.
+            Ok(st)
+                if st.is_symlink()
+                    && fs::metadata(&path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+            Ok(_) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                unused.get_or_insert(name);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Cannot inspect shell profile {}: {e}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    unused.ok_or_else(|| "No safe Bash login profile is available for PATH setup.".into())
+}
+fn shell_profile_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(st)
+            if st.is_file()
+                && st.uid() == unsafe { libc::geteuid() }
+                && st.len() < MAX_SHELL_PROFILE_SIZE =>
+        {
+            Ok(Some(st))
+        }
+        Ok(_) => Err(format!("Unsafe shell profile: {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "Cannot inspect shell profile: {}: {e}",
+            path.display()
+        )),
+    }
+}
+fn path_targets(layout: &Layout, bash: &str) -> Result<PathTargets, String> {
+    let targets = PathTargets {
+        bash: layout.home.join(bash),
+        zsh: layout.home.join(".zprofile"),
+    };
+    for path in [&targets.zsh, &targets.bash] {
+        shell_profile_metadata(path)?;
+    }
+    Ok(targets)
+}
+fn inactive_bash_artifact(key: &str, artifact: &Artifact, active: &str) -> bool {
+    artifact.kind == "path" && key != active && BASH_LOGIN_PROFILES.contains(&key)
+}
+fn prune_retired_bash_entries(manifest: &mut Manifest, active: &str) {
+    manifest.artifacts.retain(|key, artifact| {
+        if !inactive_bash_artifact(key, artifact, active) {
+            return true;
+        }
+        match shell_profile_metadata(&artifact.path) {
+            Ok(None) => false,
+            Ok(Some(_)) => {
+                fs::read_to_string(&artifact.path).map_or(true, |text| text.contains(PATH_MARKER))
+            }
+            Err(_) => true,
+        }
+    });
+}
 fn desired(
     layout: &Layout,
     cached: &Path,
-    configure_path: bool,
+    targets: Option<&PathTargets>,
 ) -> Result<Vec<(String, Artifact)>, String> {
     let skill_hash = tree_hash(&layout.resources.join("skill"))?;
     let mut items = vec![
@@ -613,12 +903,16 @@ fn desired(
             },
         ));
     }
-    if configure_path {
-        for name in [".zprofile", ".bash_profile"] {
+    if let Some(targets) = targets {
+        for path in [&targets.zsh, &targets.bash] {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Invalid shell profile path")?;
             items.push((
                 name.into(),
                 Artifact {
-                    path: layout.home.join(name),
+                    path: path.clone(),
                     kind: "path".into(),
                     fingerprint: hash(PATH_BLOCK.as_bytes()),
                     ..Default::default()
@@ -659,9 +953,19 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
     let required = required_keys
         .iter()
         .all(|key| manifest.artifacts.get(key).is_some_and(matches));
-    let path_configured = [".zprofile", ".bash_profile"]
-        .iter()
-        .all(|name| manifest.artifacts.get(*name).is_some_and(matches));
+    let bash = bash_login_profile(layout);
+    let path_blocks_written = bash.as_ref().is_ok_and(|bash_profile| {
+        [".zprofile", *bash_profile]
+            .iter()
+            .all(|name| manifest.artifacts.get(*name).is_some_and(matches))
+    });
+    let (path_targets, path_target_error) = match &bash {
+        Ok(name) => match path_targets(layout, name) {
+            Ok(targets) => (Some(targets), None),
+            Err(error) => (None, Some(error)),
+        },
+        Err(error) => (None, Some(error.clone())),
+    };
     let mut issues = Vec::new();
     if !layout.installed() {
         issues.push("Move StackHarbor.app to /Applications or ~/Applications and reopen it before installation. Mounted DMG and temporary copies cannot install integrations.".into());
@@ -676,7 +980,12 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
     } else {
         issues.push("Required cached command line program is not installed".into());
     }
-    if manifest.artifacts.values().any(|a| !matches(a)) {
+    if manifest.artifacts.iter().any(|(key, artifact)| {
+        !bash
+            .as_ref()
+            .is_ok_and(|active| inactive_bash_artifact(key, artifact, active))
+            && !matches(artifact)
+    }) {
         issues.push("Some integrations are missing or changed; repair is required".into());
     }
     Ok(SetupStatus {
@@ -691,7 +1000,9 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
         installed_path: layout.bundle.to_string_lossy().into_owned(),
         cli_path: layout.cli().to_string_lossy().into_owned(),
         skill_path: layout.skill().to_string_lossy().into_owned(),
-        path_configured,
+        path_blocks_written,
+        path_targets,
+        path_target_error,
         agreement: AgreementState {
             accepted,
             ..manifest.agreement
@@ -730,6 +1041,8 @@ fn stage_artifact(
             && previous.fingerprint == artifact.fingerprint
         {
             artifact.applied = true;
+            artifact.path_file_created = previous.path_file_created;
+            artifact.path_separator_added = previous.path_separator_added;
             manifest.artifacts.insert(key.into(), artifact);
             layout.save(manifest)?;
             return Ok(());
@@ -737,22 +1050,17 @@ fn stage_artifact(
     }
     // PATH files are shared files: preserve all user text outside our exact block.
     if artifact.kind == "path" {
-        let st = fs::symlink_metadata(&artifact.path).ok();
-        if st.as_ref().is_some_and(|s| {
-            !s.is_file() || s.uid() != unsafe { libc::geteuid() } || s.len() > 2 * 1024 * 1024
-        }) {
-            return Err(format!("Unsafe shell profile: {}", artifact.path.display()));
-        }
+        let st = shell_profile_metadata(&artifact.path)?;
         let text = if st.is_some() {
             fs::read_to_string(&artifact.path).map_err(|e| e.to_string())?
         } else {
             String::new()
         };
         let owned = manifest.artifacts.get(key).is_some_and(matches);
-        if text.contains("StackHarbor managed PATH") && !owned && !migrate {
+        if text.contains(PATH_MARKER) && !owned && !migrate {
             return Err("Existing PATH block requires explicit backed-up migration".into());
         }
-        if text.contains("StackHarbor managed PATH") && text.matches(PATH_BLOCK).count() != 1 {
+        if text.contains(PATH_MARKER) && text.matches(PATH_BLOCK).count() != 1 {
             return Err("Shell profile has a modified or duplicate PATH block; preserve it and repair the block manually".into());
         }
         if !owned && text.contains(PATH_BLOCK) {
@@ -763,18 +1071,19 @@ fn stage_artifact(
             atomic_write(&backup, text.as_bytes(), 0o600)?;
             artifact.backup = Some(backup);
         }
+        let append_block = !text.contains(PATH_BLOCK);
+        artifact.path_file_created = st.is_none();
+        artifact.path_separator_added = append_block && !text.is_empty() && !text.ends_with('\n');
         manifest.artifacts.insert(key.into(), artifact.clone());
         manifest.complete = false;
         layout.save(manifest)?;
-        if !text.contains(PATH_BLOCK) {
-            let next = format!(
-                "{text}{}{PATH_BLOCK}",
-                if text.is_empty() || text.ends_with('\n') {
-                    ""
-                } else {
-                    "\n"
-                }
-            );
+        if append_block {
+            let separator = if artifact.path_separator_added {
+                "\n"
+            } else {
+                ""
+            };
+            let next = format!("{text}{separator}{PATH_BLOCK}");
             atomic_write(
                 &artifact.path,
                 next.as_bytes(),
@@ -856,7 +1165,7 @@ pub fn setup(
     agreement_hash: &str,
     auto_start: bool,
     migrate: bool,
-    configure_path: bool,
+    previewed_targets: Option<PathTargets>,
 ) -> Result<SetupStatus, String> {
     let _guard = INSTALL_LOCK.lock().map_err(|e| e.to_string())?;
     if !layout.installed() {
@@ -869,6 +1178,15 @@ pub fn setup(
                 .into(),
         );
     }
+    let bash = if let Some(expected) = &previewed_targets {
+        let name = bash_login_profile(layout)?;
+        if path_targets(layout, name)? != *expected {
+            return Err(PATH_TARGETS_CHANGED.into());
+        }
+        Some(name)
+    } else {
+        None
+    };
     let _lock = lock(layout)?;
     let mut manifest = layout.manifest()?;
     manifest.agreement = AgreementState {
@@ -878,10 +1196,11 @@ pub fn setup(
     };
     manifest.accepted_at = now();
     manifest.complete = false;
+    manifest.engine_registration_refresh = None;
     layout.save(&manifest)?;
     let result = (|| {
         let cached = cache(layout, &mut manifest)?;
-        let desired = desired(layout, &cached, configure_path)?;
+        let desired = desired(layout, &cached, previewed_targets.as_ref())?;
         if !migrate {
             let found = conflicts(layout, &manifest);
             if !found.is_empty() {
@@ -889,7 +1208,13 @@ pub fn setup(
             }
         }
         for (key, artifact) in desired {
+            if bash == Some(key.as_str()) && bash_login_profile(layout)? != key {
+                return Err(PATH_TARGETS_CHANGED.into());
+            }
             stage_artifact(layout, &mut manifest, &key, artifact, migrate)?;
+        }
+        if let Some(active) = bash {
+            prune_retired_bash_entries(&mut manifest, active);
         }
         let background = service(1)?;
         if background != "enabled" {
@@ -926,6 +1251,23 @@ pub fn set_autostart(layout: &Layout, enabled: bool) -> Result<SetupStatus, Stri
     service(if enabled { 11 } else { 12 })?;
     status(layout)
 }
+fn remove_path_block(artifact: &Artifact) -> Result<(), String> {
+    let path = &artifact.path;
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let (before, after) = text
+        .split_once(PATH_BLOCK)
+        .ok_or("Managed PATH block missing")?;
+    if artifact.path_file_created && before.is_empty() && after.is_empty() {
+        return fs::remove_file(path).map_err(|e| e.to_string());
+    }
+    let before = if artifact.path_separator_added && after.is_empty() {
+        before.strip_suffix('\n').unwrap_or(before)
+    } else {
+        before
+    };
+    let mode = fs::metadata(path).map_err(|e| e.to_string())?.mode() & 0o777;
+    atomic_write(path, format!("{before}{after}").as_bytes(), mode)
+}
 pub fn uninstall(
     layout: &Layout,
     engine: &crate::engine::Engine,
@@ -952,6 +1294,9 @@ pub fn uninstall(
     // workspace process; a refused idle shutdown makes uninstall a no-op.
     let _ = (engine, namespace);
     crate::engine::Engine::idle_shutdown()?;
+    if manifest.engine_registration_refresh.take().is_some() {
+        layout.save(&manifest)?;
+    }
     service(2)?;
     service(12)?;
     let mut issues = Vec::new();
@@ -966,19 +1311,7 @@ pub fn uninstall(
             }
         } else {
             let result = match artifact.kind.as_str() {
-                "path" => fs::read_to_string(&artifact.path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|text| {
-                        let mode = fs::metadata(&artifact.path)
-                            .map_err(|e| e.to_string())?
-                            .mode()
-                            & 0o777;
-                        atomic_write(
-                            &artifact.path,
-                            text.replacen(PATH_BLOCK, "", 1).as_bytes(),
-                            mode,
-                        )
-                    }),
+                "path" => remove_path_block(&artifact),
                 "tree" => fs::remove_dir_all(&artifact.path).map_err(|e| e.to_string()),
                 "link" => fs::remove_file(&artifact.path).map_err(|e| e.to_string()),
                 _ => Err("Unknown owned artifact type".into()),
@@ -1036,14 +1369,239 @@ mod tests {
             home,
         }
     }
+
+    struct Upgrade<'a> {
+        layout: &'a Layout,
+        events: Vec<&'static str>,
+        status: &'static str,
+        after_removal: &'static str,
+        after_lock: Option<&'static str>,
+        actual_lock_available: bool,
+        job_absent: bool,
+        fail: Option<&'static str>,
+    }
+
+    impl<'a> Upgrade<'a> {
+        fn new(layout: &'a Layout, status: &'static str) -> Self {
+            Self {
+                layout,
+                events: vec![],
+                status,
+                after_removal: "not_registered",
+                after_lock: None,
+                actual_lock_available: true,
+                job_absent: status == "not_registered",
+                fail: None,
+            }
+        }
+
+        fn pending(&self) -> bool {
+            self.layout
+                .manifest()
+                .unwrap()
+                .engine_registration_refresh
+                .as_ref()
+                == Some(&self.layout.bundle)
+        }
+
+        fn run(&mut self, resume_only: bool) -> Result<bool, String> {
+            repair_engine_registration(self.pending(), resume_only, self)
+        }
+    }
+
+    impl EngineRegistration for Upgrade<'_> {
+        type Lock = ();
+
+        fn status(&mut self) -> Result<String, String> {
+            self.events.push("read status");
+            Ok(self.status.into())
+        }
+
+        fn idle_lock(&mut self) -> Result<Option<(Self::Lock, bool)>, String> {
+            self.events.push("lock engine");
+            if let Some(status) = self.after_lock {
+                self.status = status;
+            }
+            Ok(self.actual_lock_available.then_some(((), self.job_absent)))
+        }
+
+        fn set_pending(&mut self, pending: bool) -> Result<(), String> {
+            self.events.push(if pending {
+                "record refresh"
+            } else {
+                "clear refresh"
+            });
+            let mut manifest = self.layout.manifest()?;
+            MacEngineRegistration {
+                layout: self.layout,
+                manifest: &mut manifest,
+            }
+            .set_pending(pending)
+        }
+
+        fn unregister(&mut self, _: &()) -> Result<String, String> {
+            self.events.push("unregister");
+            assert!(
+                self.pending(),
+                "record the repair before asking macOS to unregister"
+            );
+            if self.fail == Some("unregister") {
+                return Err("unregister timed out".into());
+            }
+            self.status = self.after_removal;
+            self.events.push("unregister completed");
+            Ok("unregistered_for_refresh".into())
+        }
+
+        fn refresh_bundle(&mut self) -> Result<(), String> {
+            self.events.push("refresh bundle");
+            if self.fail == Some("refresh bundle") {
+                return Err("Launch Services timed out".into());
+            }
+            Ok(())
+        }
+
+        fn register(&mut self) -> Result<String, String> {
+            self.events.push("register");
+            assert_eq!(self.status, "not_registered");
+            if self.fail == Some("register") {
+                return Err("registration failed".into());
+            }
+            self.status = "enabled";
+            Ok(self.status.into())
+        }
+    }
+
+    #[test]
+    fn upgrade_does_not_unregister_without_the_actual_engine_lock() {
+        let layout = layout();
+        let mut upgrade = Upgrade::new(&layout, "enabled");
+        upgrade.actual_lock_available = false;
+        assert!(!upgrade.run(false).unwrap());
+        assert_eq!(upgrade.events, ["read status", "lock engine"]);
+        assert!(!upgrade.pending());
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+
+    #[test]
+    fn upgrade_never_restores_disabled_background_permission() {
+        let layout = layout();
+        let _lock = lock(&layout).unwrap();
+        let mut disabled = Upgrade::new(&layout, "requires_approval");
+        assert!(!disabled.run(false).unwrap());
+        assert_eq!(disabled.events, ["read status"]);
+
+        let mut disabled_during_refresh = Upgrade::new(&layout, "enabled");
+        disabled_during_refresh.after_removal = "requires_approval";
+        assert!(!disabled_during_refresh.run(false).unwrap());
+        assert!(!disabled_during_refresh.events.contains(&"register"));
+        assert!(!disabled_during_refresh.pending());
+
+        disabled.set_pending(true).unwrap();
+        disabled.events.clear();
+        assert!(!disabled.run(true).unwrap());
+        assert_eq!(disabled.events, ["read status", "clear refresh"]);
+        assert!(!disabled.pending());
+
+        let mut revoked_while_locking = Upgrade::new(&layout, "enabled");
+        revoked_while_locking.after_lock = Some("requires_approval");
+        assert!(!revoked_while_locking.run(false).unwrap());
+        assert_eq!(
+            revoked_while_locking.events,
+            ["read status", "lock engine", "read status"]
+        );
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+
+    #[test]
+    fn upgrade_waits_for_unregister_before_refreshing_and_registering() {
+        let layout = layout();
+        let _lock = lock(&layout).unwrap();
+        let mut upgrade = Upgrade::new(&layout, "enabled");
+        assert!(upgrade.run(false).unwrap());
+        assert_eq!(
+            upgrade.events,
+            [
+                "read status",
+                "lock engine",
+                "read status",
+                "record refresh",
+                "unregister",
+                "unregister completed",
+                "read status",
+                "refresh bundle",
+                "read status",
+                "register",
+                "clear refresh",
+            ]
+        );
+        assert!(!upgrade.pending());
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+
+    #[test]
+    fn upgrade_resumes_from_disk_after_failures_without_a_second_unregister() {
+        for failure in ["unregister", "refresh bundle", "register"] {
+            let layout = layout();
+            let _lock = lock(&layout).unwrap();
+            let mut upgrade = Upgrade::new(&layout, "enabled");
+            upgrade.fail = Some(failure);
+            assert!(upgrade.run(false).is_err());
+            assert!(upgrade.pending());
+            if failure == "unregister" {
+                assert!(!upgrade.events.contains(&"refresh bundle"));
+                assert!(!upgrade.events.contains(&"register"));
+                // The timeout leaves the old job and callback outstanding.
+                let mut in_flight = Upgrade::new(&layout, "enabled");
+                assert!(!in_flight.run(true).unwrap());
+                assert!(in_flight.pending());
+                let mut awaiting_job_removal = Upgrade::new(&layout, "not_registered");
+                awaiting_job_removal.job_absent = false;
+                assert!(!awaiting_job_removal.run(true).unwrap());
+                assert!(awaiting_job_removal.pending());
+                assert_eq!(
+                    awaiting_job_removal.events,
+                    ["read status", "lock engine", "read status"]
+                );
+            }
+
+            let mut reopened = Upgrade::new(&layout, "not_registered");
+            if failure == "unregister" {
+                // The completion arrived after an engine request read the
+                // old status, but before that request acquired the lease.
+                reopened.status = "enabled";
+                reopened.after_lock = Some("not_registered");
+            }
+            assert!(reopened.run(failure != "unregister").unwrap());
+            assert_eq!(
+                reopened.events,
+                [
+                    "read status",
+                    "lock engine",
+                    "read status",
+                    "read status",
+                    "refresh bundle",
+                    "read status",
+                    "register",
+                    "clear refresh"
+                ]
+            );
+            assert!(!reopened.pending());
+            let mut unregistered_by_user = Upgrade::new(&layout, "not_registered");
+            assert!(!unregistered_by_user.run(true).unwrap());
+            assert_eq!(unregistered_by_user.events, ["read status"]);
+            fs::remove_dir_all(layout.home).unwrap();
+        }
+    }
+
     #[test]
     fn installer_refuses_dmg_and_requires_current_agreement_before_writes() {
         let mut layout = layout();
         assert!(layout.installed());
-        assert!(setup(&layout, false, "", false, false, false).is_err());
+        assert!(setup(&layout, false, "", false, false, None).is_err());
         assert!(!layout.state.exists());
         assert!(!layout.cli().exists());
-        assert!(setup(&layout, true, "wrong", false, false, false).is_err());
+        assert!(setup(&layout, true, "wrong", false, false, None).is_err());
         layout.bundle = PathBuf::from("/Volumes/StackHarbor/StackHarbor.app");
         assert!(!layout.installed());
         fs::remove_dir_all(layout.home).unwrap();
@@ -1070,7 +1628,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let artifact = desired(&layout, Path::new("/cache/stackharbor"), false)
+        let artifact = desired(&layout, Path::new("/cache/stackharbor"), None)
             .unwrap()
             .remove(1)
             .1;
@@ -1166,7 +1724,7 @@ mod tests {
         let layout = layout();
         let _lock = lock(&layout).unwrap();
         let mut manifest = Manifest::default();
-        let artifact = desired(&layout, Path::new("/cache/stackharbor"), false)
+        let artifact = desired(&layout, Path::new("/cache/stackharbor"), None)
             .unwrap()
             .remove(1)
             .1;
@@ -1217,6 +1775,213 @@ mod tests {
             .contains("export LATER=2"));
         fs::remove_dir_all(layout.home).unwrap();
     }
+    fn bash_login(layout: &Layout) -> String {
+        let output = Command::new("/bin/bash")
+            .args([
+                "--login",
+                "-c",
+                r#"printf '%s\n' "${STACKHARBOR_PROFILE:-none}"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) printf '%s' managed ;;
+  *) printf '%s' original ;;
+esac"#,
+            ])
+            .env_clear()
+            .env("HOME", &layout.home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+    fn stage_bash_profile(layout: &Layout, manifest: &mut Manifest) {
+        let targets = path_targets(layout, bash_login_profile(layout).unwrap()).unwrap();
+        let (key, artifact) = desired(layout, Path::new("/cache/stackharbor"), Some(&targets))
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| BASH_LOGIN_PROFILES.contains(&key.as_str()))
+            .unwrap();
+        stage_artifact(layout, manifest, &key, artifact, false).unwrap();
+    }
+    #[test]
+    fn bash_selection_skips_dangling_links_but_retains_symlink_write_protection() {
+        let layout = layout();
+        let missing = layout.home.join("missing");
+        let link = layout.home.join(".bash_login");
+        let profile = layout.home.join(".profile");
+        symlink(&missing, &link).unwrap();
+        fs::write(&profile, "export STACKHARBOR_PROFILE=fallback\n").unwrap();
+        assert_eq!(bash_login(&layout), "fallback\noriginal");
+        assert_eq!(bash_login_profile(&layout).unwrap(), ".profile");
+        stage_bash_profile(&layout, &mut Manifest::default());
+        assert_eq!(bash_login(&layout), "fallback\nmanaged");
+        assert_eq!(fs::read_link(&link).unwrap(), missing);
+        assert!(!layout.home.join(".bash_profile").exists());
+
+        fs::write(&missing, "export STACKHARBOR_PROFILE=linked\n").unwrap();
+        assert_eq!(bash_login_profile(&layout).unwrap(), ".bash_login");
+        assert!(path_targets(&layout, ".bash_login").is_err());
+        assert_eq!(bash_login(&layout), "linked\noriginal");
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+    #[test]
+    fn changed_path_preview_is_rejected_before_installation_writes() {
+        let layout = layout();
+        let profile = layout.home.join(".profile");
+        fs::write(&profile, "").unwrap();
+        let preview = status(&layout).unwrap().path_targets.unwrap();
+        assert_eq!(preview.bash, profile);
+        let higher = layout.home.join(".bash_profile");
+        fs::write(&higher, "export STACKHARBOR_PROFILE=new\n").unwrap();
+        let result = setup(
+            &layout,
+            true,
+            &agreement().hash,
+            false,
+            false,
+            Some(preview),
+        );
+        assert_eq!(result.err().as_deref(), Some(PATH_TARGETS_CHANGED));
+        assert!(!layout.state.exists());
+        assert!(!layout.cli().exists());
+        assert!(!layout.home.join(".zprofile").exists());
+        assert_eq!(bash_login(&layout), "new\noriginal");
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+    #[test]
+    fn written_path_blocks_do_not_require_reaching_them_in_a_login_shell() {
+        let layout = layout();
+        let profile = layout.home.join(".profile");
+        fs::write(&profile, "export STACKHARBOR_PROFILE=early\nreturn\n").unwrap();
+        let _lock = lock(&layout).unwrap();
+        let targets = path_targets(&layout, ".profile").unwrap();
+        let mut manifest = Manifest::default();
+        for (key, artifact) in desired(&layout, Path::new("/cache/stackharbor"), Some(&targets))
+            .unwrap()
+            .into_iter()
+            .filter(|(_, artifact)| artifact.kind == "path")
+        {
+            stage_artifact(&layout, &mut manifest, &key, artifact, false).unwrap();
+        }
+        assert!(status(&layout).unwrap().path_blocks_written);
+        assert_eq!(bash_login(&layout), "early\noriginal");
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+    #[test]
+    fn legacy_install_manifest_keeps_a_profile_with_unknown_creation_history() {
+        let layout = layout();
+        let path = layout.home.join(".bash_profile");
+        fs::write(&path, PATH_BLOCK).unwrap();
+        crate::private::directory(&layout.state).unwrap();
+        atomic_write(
+            &layout.state.join("install.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "artifacts": {
+                    ".bash_profile": {
+                        "path": path, "kind": "path",
+                        "fingerprint": hash(PATH_BLOCK.as_bytes()), "applied": true
+                    }
+                }
+            }))
+            .unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let mut manifest = layout.manifest().unwrap();
+        stage_bash_profile(&layout, &mut manifest);
+        let artifact = &layout.manifest().unwrap().artifacts[".bash_profile"];
+        assert!(current_owned(artifact));
+        assert!(!artifact.path_file_created);
+        remove_path_block(artifact).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "");
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+    #[test]
+    fn bash_login_keeps_its_original_profile_and_loading_order() {
+        let original = "export STACKHARBOR_PROFILE=existing";
+        for (index, name) in BASH_LOGIN_PROFILES.iter().enumerate() {
+            let layout = layout();
+            let _lock = lock(&layout).unwrap();
+            let path = layout.home.join(name);
+            fs::write(&path, original).unwrap();
+            for lower in &BASH_LOGIN_PROFILES[index + 1..] {
+                fs::write(
+                    layout.home.join(lower),
+                    "export STACKHARBOR_PROFILE=shadowed\n",
+                )
+                .unwrap();
+            }
+            assert_eq!(bash_login(&layout), "existing\noriginal", "{name}");
+
+            stage_bash_profile(&layout, &mut Manifest::default());
+            let mut manifest = layout.manifest().unwrap();
+            stage_bash_profile(&layout, &mut manifest);
+            assert_eq!(bash_login(&layout), "existing\nmanaged", "{name}");
+            assert!(BASH_LOGIN_PROFILES[..index]
+                .iter()
+                .all(|higher| !layout.home.join(higher).exists()));
+            let artifact = &layout.manifest().unwrap().artifacts[*name];
+            assert!(current_owned(artifact));
+            remove_path_block(artifact).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(bash_login(&layout), "existing\noriginal", "{name}");
+            for lower in &BASH_LOGIN_PROFILES[index + 1..] {
+                assert_eq!(
+                    fs::read_to_string(layout.home.join(lower)).unwrap(),
+                    "export STACKHARBOR_PROFILE=shadowed\n"
+                );
+            }
+            fs::remove_dir_all(layout.home).unwrap();
+        }
+    }
+    #[test]
+    fn uninstall_removes_an_unchanged_created_bash_profile_but_keeps_existing_empty_files() {
+        for preexisting in [false, true] {
+            let layout = layout();
+            let _lock = lock(&layout).unwrap();
+            let path = layout.home.join(".bash_profile");
+            if preexisting {
+                fs::write(&path, "").unwrap();
+            }
+            stage_bash_profile(&layout, &mut Manifest::default());
+            stage_bash_profile(&layout, &mut layout.manifest().unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), PATH_BLOCK);
+            assert_eq!(bash_login(&layout), "none\nmanaged");
+            fs::write(
+                layout.home.join(".profile"),
+                "export STACKHARBOR_PROFILE=fallback\n",
+            )
+            .unwrap();
+
+            let artifact = &layout.manifest().unwrap().artifacts[".bash_profile"];
+            assert!(current_owned(artifact));
+            remove_path_block(artifact).unwrap();
+            assert_eq!(path.exists(), preexisting);
+            if preexisting {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "");
+                assert_eq!(bash_login(&layout), "none\noriginal");
+            } else {
+                assert_eq!(bash_login(&layout), "fallback\noriginal");
+            }
+            fs::remove_dir_all(layout.home).unwrap();
+        }
+    }
+    #[test]
+    fn uninstall_preserves_user_content_added_to_a_created_bash_profile() {
+        let layout = layout();
+        let _lock = lock(&layout).unwrap();
+        let mut manifest = Manifest::default();
+        stage_bash_profile(&layout, &mut manifest);
+        let artifact = &manifest.artifacts[".bash_profile"];
+        let user_text = "export STACKHARBOR_PROFILE=added\n";
+        fs::write(&artifact.path, format!("{PATH_BLOCK}{user_text}")).unwrap();
+        assert!(current_owned(artifact));
+        remove_path_block(artifact).unwrap();
+        assert_eq!(fs::read_to_string(&artifact.path).unwrap(), user_text);
+        assert_eq!(bash_login(&layout), "added\noriginal");
+        fs::remove_dir_all(layout.home).unwrap();
+    }
     #[test]
     fn symlink_parents_and_malicious_skill_links_are_refused() {
         let layout = layout();
@@ -1232,6 +1997,14 @@ mod tests {
     fn agreement_hash_covers_full_publisher_license_and_path_preview() {
         let agreement = agreement();
         assert_eq!(agreement.hash, hash(agreement.text.as_bytes()));
+        assert_eq!(
+            agreement.hash,
+            "cdb854b2cd741dbb1ddf4c0414b12b3cabf0a5530492953ce663d98750d74a65"
+        );
+        assert_eq!(agreement.version, "2026-11-14");
+        assert!(agreement.text_zh_cn.contains(PUBLISHER));
+        assert!(agreement.text_zh_cn.contains(PATH_BLOCK));
+        assert!(agreement.text_zh_cn.contains("明示或默示保证"));
         assert!(agreement.text.contains(PUBLISHER));
         assert!(agreement.text.contains(PATH_BLOCK));
         assert!(agreement.text.contains("MIT License"));

@@ -65,6 +65,18 @@ it("bounds a native request and preserves its unknown outcome without a retry", 
   expect(invoke).toHaveBeenCalledTimes(1);
 });
 
+it("lets the initial inventory read finish after a native registration refresh", async () => {
+  vi.useFakeTimers();
+  window.__STACKHARBOR_DESKTOP__ = { namespace: "personal" };
+  invoke.mockImplementation(() => new Promise(resolve => {
+    setTimeout(() => resolve({ status: 200, body: JSON.stringify({ data: { sessions: [] } }) }), 15000);
+  }));
+  const inventory = new ApiClient(vi.fn()).inventory();
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(await inventory).toEqual({ sessions: [] });
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
 it("delivers native SSE-equivalent events and unsubscribes exactly once", async () => {
   window.__STACKHARBOR_DESKTOP__ = { namespace: "personal" };
   invoke.mockResolvedValue("subscription-1");

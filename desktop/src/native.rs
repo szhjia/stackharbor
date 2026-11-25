@@ -62,14 +62,14 @@ fn configure_smoke() -> Result<(), String> {
         .ok_or("Invalid smoke token")?;
     let phase = value["phase"]
         .as_str()
-        .filter(|p| matches!(*p, "install" | "uninstall"))
+        .filter(|p| matches!(*p, "install" | "repair" | "uninstall"))
         .ok_or("Invalid smoke phase")?;
     SMOKE
         .set(Smoke {
             root,
             token: token.into(),
             phase: phase.into(),
-            background: AtomicBool::new(phase == "uninstall"),
+            background: AtomicBool::new(phase != "install"),
             autostart: AtomicBool::new(false),
         })
         .map_err(|_| "Smoke already configured".to_string())
@@ -250,16 +250,7 @@ async fn desktop_request(
     let engine = state.engine.clone();
     let layout = state.layout.clone();
     let namespace = window_namespace(&window, &app)?;
-    blocking(move || {
-        engine.request(
-            &install::binary(&layout)?,
-            &namespace,
-            &method,
-            &path,
-            body.as_deref(),
-        )
-    })
-    .await
+    blocking(move || engine.request(&layout, &namespace, &method, &path, body.as_deref())).await
 }
 #[tauri::command]
 async fn desktop_subscribe(
@@ -279,8 +270,7 @@ async fn desktop_subscribe(
     if subscriptions.lock().map_err(|e| e.to_string())?.len() >= 16 {
         return Err("Too many event subscriptions".into());
     }
-    let mut body =
-        blocking(move || engine.subscribe(&install::binary(&layout)?, &namespace, &path)).await?;
+    let mut body = blocking(move || engine.subscribe(&layout, &namespace, &path)).await?;
     authorized(&window)?;
     let mut locked = subscriptions.lock().map_err(|e| e.to_string())?;
     if locked.len() >= 16 {
@@ -348,7 +338,7 @@ async fn desktop_status(
 ) -> Result<SetupStatus, String> {
     authorized(&window)?;
     let layout = app.state::<Native>().layout.clone();
-    blocking(move || install::status(&layout)).await
+    blocking(move || install::status_with_engine_recovery(&layout)).await
 }
 #[tauri::command]
 fn desktop_agreement(window: WebviewWindow) -> Result<install::Agreement, String> {
@@ -363,7 +353,7 @@ async fn desktop_setup(
     agreement_hash: String,
     auto_start: bool,
     migrate_conflicts: bool,
-    configure_path: bool,
+    path_targets: Option<install::PathTargets>,
 ) -> Result<SetupStatus, String> {
     authorized(&window)?;
     let layout = app.state::<Native>().layout.clone();
@@ -374,7 +364,7 @@ async fn desktop_setup(
             &agreement_hash,
             auto_start,
             migrate_conflicts,
-            configure_path,
+            path_targets,
         )
     })
     .await
