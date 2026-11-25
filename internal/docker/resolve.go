@@ -208,11 +208,7 @@ func (m *Manager) ScopeKey() string {
 }
 func (m *Manager) CheckResolved(ctx context.Context) error {
 	if m.adopted {
-		services := make([]string, 0, len(m.specs))
-		for _, spec := range m.specs {
-			services = append(services, spec.Service)
-		}
-		_, err := m.verifyAdopted(ctx, services)
+		_, err := m.verifyAdopted(ctx, m.adoptedServices())
 		return err
 	}
 	if m.scope == nil {

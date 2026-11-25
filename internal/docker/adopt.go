@@ -115,10 +115,7 @@ func (m *Manager) Pin(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	services := make([]string, 0, len(m.specs))
-	for _, spec := range m.specs {
-		services = append(services, spec.Service)
-	}
+	services := m.adoptedServices()
 	rows, err := m.adoptedContainers(ctx, services)
 	if err != nil {
 		return err
@@ -134,7 +131,14 @@ func (m *Manager) Pin(ctx context.Context) error {
 
 func (m *Manager) verifyAdopted(ctx context.Context, services []string) (map[string]adoptedContainer, error) {
 	id, err := m.Identity(ctx)
-	if err != nil || id.Endpoint != m.endpoint || m.endpoint == "" {
+	if err != nil {
+		return nil, err
+	}
+	return m.verifyAdoptedIdentity(ctx, id, services)
+}
+
+func (m *Manager) verifyAdoptedIdentity(ctx context.Context, id Identity, services []string) (map[string]adoptedContainer, error) {
+	if id.Endpoint != m.endpoint || m.endpoint == "" {
 		return nil, errors.New("Docker daemon identity changed; reopen the session")
 	}
 	rows, err := m.adoptedContainers(ctx, services)
@@ -153,12 +157,16 @@ func (m *Manager) verifyAdopted(ctx context.Context, services []string) (map[str
 	return rows, nil
 }
 
-func (m *Manager) observeAdopted(ctx context.Context) ([]model.DockerSnapshot, string) {
+func (m *Manager) adoptedServices() []string {
 	services := make([]string, 0, len(m.specs))
 	for _, spec := range m.specs {
 		services = append(services, spec.Service)
 	}
-	rows, err := m.verifyAdoptedObservation(ctx, services)
+	return services
+}
+
+func (m *Manager) observeAdopted(ctx context.Context) ([]model.DockerSnapshot, string) {
+	rows, err := m.verifyAdoptedObservation(ctx, m.adoptedServices())
 	if err != nil {
 		return m.Specs(), err.Error()
 	}
@@ -217,9 +225,16 @@ func (m *Manager) bindingAdopted(ctx context.Context, services []string) (string
 	if err != nil {
 		return "", err
 	}
+	return m.adoptedBinding(rows, services)
+}
+
+func (m *Manager) adoptedBinding(rows map[string]adoptedContainer, services []string) (string, error) {
 	parts := []string{m.endpoint, m.Project}
 	for _, service := range services {
-		row := rows[service]
+		row, ok := rows[service]
+		if !ok {
+			return "", fmt.Errorf("Container %s was not pinned when the session opened", service)
+		}
 		parts = append(parts, service+":"+row.ID+":"+row.State.Status)
 		if row.State.Health != nil {
 			parts = append(parts, service+":health:"+row.State.Health.Status)

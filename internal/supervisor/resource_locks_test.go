@@ -267,3 +267,83 @@ func TestCleanupReportsRunningResourceWithUnknownDaemonIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanCollectsIndependentDockerResourceGroupsConcurrently(t *testing.T) {
+	root := t.TempDir()
+	fakeDocker := `#!/bin/sh
+case "$1" in
+info)
+  if [ -f "$PLAN_FIXTURE/armed" ]; then sleep 2.15; fi
+  printf '"fixture-daemon"'
+  ;;
+ps)
+  case "$*" in
+    *label=com.docker.compose.project=pg*) project=pg; digit=a; peer=s3;;
+    *label=com.docker.compose.project=s3*) project=s3; digit=b; peer=pg;;
+    *) exit 1;;
+  esac
+  if [ -f "$PLAN_FIXTURE/armed" ]; then
+    : > "$PLAN_FIXTURE/$project"
+    while [ ! -f "$PLAN_FIXTURE/$peer" ]; do sleep 0.02; done
+  fi
+  id=$(printf '%064d' 0 | tr 0 "$digit")
+  printf '%s %s\n' "$id" "$project"
+  ;;
+inspect)
+  case "$2" in
+    a*) project=pg;;
+    b*) project=s3;;
+    *) exit 1;;
+  esac
+  printf '[{"Id":"%s","Config":{"Labels":{"com.docker.compose.project":"%s","com.docker.compose.service":"%s"}},"State":{"Status":"running"}}]\n' "$2" "$project" "$project"
+  ;;
+*) printf '%s\n' "$1" >> "$PLAN_FIXTURE/unexpected"; exit 2;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(root, "docker"), []byte(fakeDocker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PLAN_FIXTURE", root)
+	t.Setenv("STACKHARBOR_CACHE_DIR", t.TempDir())
+
+	api := service("app/api")
+	api.Version = 2
+	api.DependsOn = []model.ServiceID{"resource/pg", "resource/s3"}
+	api.Requires = []model.Requirement{
+		{Node: "resource/pg", Condition: "available"},
+		{Node: "resource/s3", Condition: "available"},
+	}
+	resources := model.Project{ID: "infra"}
+	for _, name := range []string{"pg", "s3"} {
+		resources.Services = append(resources.Services, model.Service{
+			ID: model.ServiceID("resource/" + name), ProjectID: resources.ID, Kind: "resource", Version: 2,
+			Resource: &model.ResourceSpec{Adapter: "existing-container", Project: name, Service: name, Control: "observe", Lifetime: "persistent", Available: "running"},
+		})
+	}
+	s, err := newManuallySampledSession(model.Workspace{Root: root, Version: 2, Projects: []model.Project{
+		resources, {ID: "app", Services: []model.Service{api}},
+	}}, &fakeRunner{}, &countingPorts{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	if err = os.WriteFile(filepath.Join(root, "armed"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	req := control.PlanRequest{Action: "start", Targets: []string{"app/api"}}
+	plan, err := NewControlBackend(s, control.Identity{}).PlanState(ctx, req)
+	if err != nil {
+		t.Fatal("independent Docker probes did not make progress together:", err)
+	}
+	execution := plan.Data.(controlExecution)
+	if len(execution.ResourceKeys) != 2 {
+		t.Fatalf("plan lost a dependency lock: %+v", execution.ResourceKeys)
+	}
+	if _, err := os.Stat(filepath.Join(root, "unexpected")); !os.IsNotExist(err) {
+		t.Fatalf("read-only plan invoked an unexpected Docker command: %v", err)
+	}
+}

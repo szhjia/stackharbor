@@ -2,12 +2,16 @@ package supervisor
 
 import (
 	"context"
+	"sort"
+	"strings"
+
 	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/docker"
 	"github.com/szhjia/stackharbor/internal/model"
-	"sort"
-	"strings"
+	"golang.org/x/sync/errgroup"
 )
+
+const maxConcurrentResourceEvidence = 4
 
 // Compute the complete resource closure before taking any resource locks. Runtime
 // recursion then borrows subsets; it never upgrades a held subset out of order.
@@ -69,29 +73,51 @@ func (s *Session) resourceEvidence(ctx context.Context, req control.PlanRequest,
 		}
 		add(s.docker, order)
 	}
-	keys, bindings := []string{}, []string{}
+	// Independent Docker scopes can be probed concurrently. Keep the limit
+	// per evidence pass so a large workspace cannot spawn unbounded probes.
+	type result struct {
+		keys     []string
+		bindings []string
+	}
+	results := make([]result, len(groups))
+	probes, probeCtx := errgroup.WithContext(ctx)
+	probes.SetLimit(maxConcurrentResourceEvidence)
+	index := 0
 	for manager, selected := range groups {
-		if err := manager.CheckResolved(ctx); err != nil {
-			return nil, nil, controlError("plan_conflict", err.Error())
-		}
-		if digest := manager.ConfigDigest(); digest != "" {
-			bindings = append(bindings, manager.ScopeKey()+":"+digest)
-		}
-		names := []string{}
-		for name := range selected {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		part, err := manager.LockKeys(ctx, names)
-		if err != nil {
-			return nil, nil, controlError("identity_conflict", "Docker endpoint identity cannot be verified; no resource changes allowed")
-		}
-		binding, err := manager.Binding(ctx, names)
-		if err != nil {
-			return nil, nil, controlError("identity_conflict", "Docker container identities cannot be verified; request a new plan")
-		}
-		keys = append(keys, part...)
-		bindings = append(bindings, binding)
+		slot := index
+		index++
+		probes.Go(func() error {
+			if err := probeCtx.Err(); err != nil {
+				return err
+			}
+			names := make([]string, 0, len(selected))
+			for name := range selected {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			keys, binding, err := manager.PlanEvidence(probeCtx, names)
+			if err != nil {
+				return err
+			}
+			bindings := []string{binding}
+			if digest := manager.ConfigDigest(); digest != "" {
+				bindings = append(bindings, manager.ScopeKey()+":"+digest)
+			}
+			results[slot] = result{keys: keys, bindings: bindings}
+			return nil
+		})
+	}
+	err := probes.Wait()
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	keys, bindings := []string{}, []string{}
+	for _, result := range results {
+		keys = append(keys, result.keys...)
+		bindings = append(bindings, result.bindings...)
 	}
 	sort.Strings(keys)
 	sort.Strings(bindings)

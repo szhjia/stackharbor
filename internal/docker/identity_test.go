@@ -31,6 +31,27 @@ func TestCanonicalIdentityAndUnknownMutationRefused(t *testing.T) {
 	}
 }
 
+func TestPlanEvidenceRejectsIdentityFromAnExpiredProbe(t *testing.T) {
+	manager := NewAdopted(t.TempDir(), "fixture", []string{"db"})
+	manager.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] != "info" {
+			t.Fatalf("unexpected Docker call after identity timeout: %v", args)
+		}
+		<-ctx.Done()
+		return []byte(`"late-daemon-id"`), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	keys, binding, err := manager.PlanEvidence(ctx, []string{"db"})
+	var api *control.APIError
+	if !errors.As(err, &api) || api.Code != "identity_conflict" || !strings.Contains(api.Message, "timed out") {
+		t.Fatalf("want an identity timeout, got %v", err)
+	}
+	if len(keys) != 0 || binding != "" {
+		t.Fatalf("expired identity authorized a plan: %v %q", keys, binding)
+	}
+}
+
 func TestManagerBorrowedLockRetainedUntilSideEffectFinishes(t *testing.T) {
 	entered, finish, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	manager := &Manager{File: "compose.yaml", Project: "shared", specs: []model.DockerSnapshot{{Service: "db"}}, run: func(_ context.Context, args ...string) ([]byte, error) {

@@ -3,8 +3,10 @@ package docker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -130,5 +132,57 @@ func TestAdoptedLiveObservation(t *testing.T) {
 	}
 	if _, err := m.Binding(ctx, []string{service}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAdoptedPlanEvidenceUsesOneFreshSnapshotForWholeScope(t *testing.T) {
+	ctx := context.Background()
+	manager := NewAdopted(t.TempDir(), "fixture", []string{"api", "db"})
+	apiID := strings.Repeat("a", 64)
+	dbID := strings.Repeat("b", 64)
+	health := "healthy"
+	var calls []string
+	manager.run = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, args[0])
+		switch args[0] {
+		case "info":
+			return []byte(`"fixture-daemon"`), nil
+		case "ps":
+			return []byte(apiID + " api\n" + dbID + " db\n"), nil
+		case "inspect":
+			if !slices.Equal(args[1:], []string{apiID, dbID}) {
+				t.Fatalf("did not inspect the whole pinned scope: %v", args)
+			}
+			return []byte(fmt.Sprintf(`[
+				{"Id":%q,"Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"api"}},"State":{"Status":"running","Health":{"Status":%q}}},
+				{"Id":%q,"Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"db"}},"State":{"Status":"running"}}
+			]`, apiID, health, dbID)), nil
+		default:
+			t.Fatalf("unexpected Docker command: %v", args)
+			return nil, nil
+		}
+	}
+	if err := manager.Pin(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	calls = nil
+	keys, binding, err := manager.PlanEvidence(ctx, []string{"api"})
+	if err != nil || len(keys) != 1 || binding == "" {
+		t.Fatalf("invalid plan evidence: %v %q %v", keys, binding, err)
+	}
+	if !slices.Equal(calls, []string{"info", "ps", "inspect"}) {
+		t.Fatalf("unexpected Docker reads: %v", calls)
+	}
+
+	health = "unhealthy"
+	nextKeys, nextBinding, err := manager.PlanEvidence(ctx, []string{"api"})
+	if err != nil || !slices.Equal(nextKeys, keys) || nextBinding == binding {
+		t.Fatalf("fresh health not reflected in plan: %v %q %v", nextKeys, nextBinding, err)
+	}
+
+	dbID = strings.Repeat("c", 64)
+	if _, _, err = manager.PlanEvidence(ctx, []string{"api"}); err == nil {
+		t.Fatal("accepted a replacement in the unselected part of the pinned scope")
 	}
 }
