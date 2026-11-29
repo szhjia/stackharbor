@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/szhjia/stackharbor/internal/engine"
+	"github.com/szhjia/stackharbor/internal/inventory"
 	"github.com/szhjia/stackharbor/internal/sessionapi"
 	"github.com/szhjia/stackharbor/internal/supervisor"
 )
@@ -248,7 +250,7 @@ func TestManagedCLIWorkspaceLifecycleAndDetachment(t *testing.T) {
 
 func managedCLIBrowserCatalogue(t *testing.T, root string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	reader, writer := io.Pipe()
 	defer reader.Close()
@@ -300,6 +302,7 @@ func managedCLIBrowserCatalogue(t *testing.T, root string) {
 	if err != nil || response.StatusCode != 200 || !strings.Contains(string(data), root) || !strings.Contains(string(data), `"workspaces"`) {
 		t.Fatal("managed browser catalogue did not use engine handler", response.StatusCode, string(data), err)
 	}
+	assertManagedBrowserObservationCadence(t, ctx, client, address, root)
 	cancel()
 	select {
 	case code := <-done:
@@ -310,6 +313,64 @@ func managedCLIBrowserCatalogue(t *testing.T, root string) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("browser gateway did not detach")
 	}
+}
+
+func assertManagedBrowserObservationCadence(t *testing.T, ctx context.Context, client *http.Client, address, root string) {
+	t.Helper()
+	readObservation := func() (time.Time, bool) {
+		response, err := client.Get(address + "/api/v1/inventory")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var payload struct{ Data inventory.Inventory }
+		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		for _, session := range payload.Data.Sessions {
+			if session.Root == root && session.Available && session.Snapshot != nil {
+				return session.Snapshot.ObservedAt, session.Stale
+			}
+		}
+		return time.Time{}, false
+	}
+	observed, _ := readObservation()
+	for deadline := time.Now().Add(3 * time.Second); observed.IsZero() && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+		observed, _ = readObservation()
+	}
+	if observed.IsZero() {
+		t.Fatal("browser did not receive the managed session snapshot")
+	}
+
+	streamContext, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	request, err := http.NewRequestWithContext(streamContext, http.MethodGet, address+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamClient := &http.Client{Jar: client.Jar}
+	stream, err := streamClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	if stream.StatusCode != http.StatusOK {
+		t.Fatal("browser event subscription failed", stream.StatusCode)
+	}
+	refreshes := 0
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
+		current, stale := readObservation()
+		if current.After(observed) && !stale {
+			observed = current
+			refreshes++
+		}
+		if refreshes >= 2 {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	t.Fatalf("active browser only received %d fresh managed observations in 8 seconds", refreshes)
 }
 
 func managedCLIRun(t *testing.T, args ...string) (int, string, string) {

@@ -12,6 +12,7 @@ import (
 	"github.com/szhjia/stackharbor/internal/process"
 	"github.com/szhjia/stackharbor/internal/sessionhost"
 	"github.com/szhjia/stackharbor/internal/web"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -289,6 +290,49 @@ func TestBackgroundOwnershipCadencePreservesInteractiveRefresh(t *testing.T) {
 	s.foreground.Add(1)
 	if s.ownershipCadence() != time.Second || s.cadence() != 2*time.Second {
 		t.Fatal("foreground refresh is not responsive")
+	}
+}
+
+func TestWebObservationStreamsHoldAndReleaseForeground(t *testing.T) {
+	s := testServer(t)
+	server := httptest.NewServer(s)
+	defer server.Close()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}}
+	client := &Client{http: &http.Client{Transport: transport, Timeout: 20 * time.Millisecond}}
+	defer client.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	namespace := privateTemp(t)
+	waitForObservers := func(want int64) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for s.foreground.Load() != want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := s.foreground.Load(); got != want {
+			t.Fatalf("foreground observers = %d, want %d", got, want)
+		}
+	}
+
+	first := client.FollowWebObservations(ctx, namespace)
+	defer first()
+	waitForObservers(1)
+	second := client.FollowWebObservations(ctx, namespace)
+	defer second()
+	waitForObservers(2)
+	// A foreground stream outlives the normal RPC deadline.
+	time.Sleep(50 * time.Millisecond)
+	if s.foreground.Load() != 2 || s.cadence() != 2*time.Second {
+		t.Fatal("browser observation used the RPC deadline")
+	}
+	first()
+	waitForObservers(1)
+	cancel()
+	waitForObservers(0)
+	if s.cadence() != 10*time.Second {
+		t.Fatal("engine stayed in the foreground after disconnect")
 	}
 }
 

@@ -203,13 +203,11 @@ it.each(["inventory", "open"])(
       },
     };
     function Harness() {
-      const [tab, setTab] = useState("services");
+      const [tab, setTab] = useState("session");
       useEvents(true, "global:1", { session: "exact", target: "" }, () => {});
       return (
         <WorkspaceDetail
           session={session}
-          resources={[]}
-          sessions={[session]}
           now={Date.now()}
           connected
           onPlan={() => {}}

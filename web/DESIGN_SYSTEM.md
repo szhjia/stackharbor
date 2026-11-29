@@ -56,28 +56,26 @@ file; layouts use `@variant mobile` etc.
 
 | Component | Responsibility | Consumers |
 | --- | --- | --- |
-| `Panel` | Surface, border and card radius; compact radius variant | Summary cards, workspace summary, all data lists, plan review sections |
+| `Panel` | Surface, border and card radius | Summary cards, workspace summary, plan review sections |
 | `DefinitionList` | Semantic `dt`/`dd` entries; details/grid/inline layouts | All entity popovers and summary metrics |
 | `InfoPopover` | Trigger, accessibility label, hover timing and portal surface | `WorkspaceInfo`, `ResourceInfo`, `NodeInfo` |
 | `WorkspaceLink` | Compact workspace name, full-path title and exact-session route | Workspace rows and resource ownership references |
-| `DataList` | Filtering, empty states, responsive table; layout variants | Workspaces, resources, services/tasks, operations |
+| `AdminTable` | Toolbar, sticky table header, scroll region and pagination | Applications and all `DataList` consumers |
+| `DataList` | TanStack column rendering, filtering and empty states | Terminal sessions, resources, tasks, dependencies, operations |
 | `MetricValue` | Consistent CPU/memory cells, including unknown values | Resource and node tables |
 
-Workspace rows use separate columns for workspace, terminal, PID, session,
-connection, services, tasks, running services, abnormal nodes and observation
-time. Full paths and TTY remain available in session details and search.
-`summarizeWorkspaceNodes` supplies the same counts to the list and workspace
-summary; a missing snapshot is unknown, while a known empty snapshot is zero.
-Resource rows separate workspace references from expandable node ownership.
-Each physical resource keeps one row, including when it has several consumers.
-Desktop column widths target `data-column` identities rather than positions.
-| Existing UI primitives | Buttons, statuses, alerts, tabs, selects, menus, dialog | All routes and connection/loading/error states |
+The shell uses a 192px desktop sidebar, a 64px icon rail and a sticky 52px
+header with breadcrumbs, connection status and refresh. `AdminTable` adapts
+the phrase-atlas management table to StackHarbor’s existing table primitives
+and tokens. Filters sit above the table frame and pagination stays outside
+the scroll region. Apply search and sort to all loaded rows before slicing
+by page. The route stores nondefault `page` and `size` values so direct links,
+reloads and log navigation restore the list.
 
-Entity components keep their own data fields and business labels. Pages choose a
-`DataList` layout (`workspaces`, `resources`, `nodes`, default) rather than wrapping
-it in page-specific styling containers. Resource data is reused in both the global
-Resources page and the workspace Resources tab. The shared shell still provides
-navigation, breadcrumbs, connection status and refresh on every route.
+The Applications table identifies rows by exact session and service. Workspaces
+shows configured workspaces in catalogue cards and terminal sessions in a
+table. Runtime Diagnostics shows one row per physical process or container
+with expandable ownership.
 
 The three entity popovers share interaction timing in `InfoPopover`; these are
 Radix behavior settings, distinct from CSS transition duration tokens. API polling,
@@ -115,13 +113,15 @@ rtk npm exec -- vite --host 127.0.0.1 --port 5174
 rtk node src/test/design-system.browser.mjs /tmp/stackharbor-design-system
 ```
 
-Set `DESIGN_SYSTEM_URL` to check a different local URL. The script checks nine
-routes (Workbench, Workspaces, Resources, Operations, Settings and four workspace tabs) at
+Set `DESIGN_SYSTEM_URL` to check a different local URL. The script checks Applications, Workspaces, Runtime Diagnostics,
+Operations, Settings and exact-session routes at
 1440/900/760/640/390/320px, saves desktop/mobile screenshots, checks document
-overflow and runtime errors, and exercises shared popovers, action menus, review
-dialogs, focus return and sidebar toggles. It also mutates spacing, typography,
+overflow and runtime errors, and exercises the application log pane, shared
+popovers, review dialogs, focus return and sidebar toggles. It also mutates spacing, typography,
 primary color and radius tokens to prove propagation through both application
 CSS and utility components, and checks dark surface separation. Targeted checks
+verify sticky table geometry, URL pagination, cross-page selection and log navigation.
+Other targeted checks
 verify light-sidebar contrast and log-surface independence, the five-second stale
 boundary, SSE-driven operation refresh with disconnected fallback, localized
 table names and column scopes, and explicit/reduced motion. `result.json` groups
@@ -129,8 +129,8 @@ these outcomes and records API request counts and screenshot paths.
 
 The existing React tests continue to cover connection recovery, routing, stale
 state, unknown metrics, ownership, log targets and confirmation safeguards. The
-browser fixture check is presentation/interaction verification; real session or
-backend operations are outside this refactor.
+browser fixture checks presentation and interactions. The real gateway check in
+\`src/test/live-control.browser.mjs\` exercises application controls and logs.
 
 Node action menu items carry the initiating button's focus key. A review may open
 before the menu's closing animation ends; the focused menu item then disappears.
@@ -153,7 +153,10 @@ permits in-session changes.
 boundaries and keep route keys, protocol values, workspace identities and log
 content unchanged. Date formatting follows the selected language.
 
-The settings route can render before inventory discovery completes. The browser
+The settings route can render before inventory discovery completes. Desktop
+integrations appear below the interface preferences. The macOS app shows live
+status and maintenance controls, and the browser points users to that location.
+The browser
 check also covers its footer placement, keyboard input, reload persistence and
 light/dark layouts at desktop and mobile sizes. `resolvedTheme` exposes the
 provider's resolved appearance to one root Sonner `Toaster`, avoiding a second
@@ -162,40 +165,27 @@ stable IDs at bottom-right; collection errors take precedence over the generic
 partial-observation notice. Full-page authentication errors retain their inline
 recovery action.
 
-## Workbench
+## Applications and workspace management
 
-The root route is Workbench / 工作台. `pages/Workbench.tsx` composes shadcn
-Cards with the existing tokens and no chart library. `lib/workbench.ts`
-derives snapshot statistics: unique workspaces, disjoint
-fresh/attention/unavailable session counts, and the top five measured
-physical resources by memory. Unknown, non-finite and negative samples are
-excluded; a measured zero remains valid. No historical trend or
-host-capacity percentage is inferred from snapshot data.
+Applications / 应用 starts at \`/\` and shows one row per service in an available
+or retained workspace snapshot. The row prioritizes identity, state, observed
+ports, web controls and logs. An application uses the exact session ID and node
+ID. A service can have several processes, which appear in Runtime Diagnostics.
+State and port labels expose stale observations and external ownership. An
+application requires positive readiness evidence before it is labeled ready.
 
-Every number is also visible as text: memory ranking rows carry a track and
-inline bar sized by the `--bar` custom property, and session health is a plain
-`dl` of three counts. Ranking labels lead with the first readable node name and
-an additional-association count; workspace, resource type and compact PID or
-container identity form the secondary line. Full internal identifiers remain in
-the linked resource inspection flow rather than the ranking row. The attention
-region is rendered only when issues exist. The memory card grows with the
-remaining viewport height and has a 400px minimum; its labelled,
-keyboard-focusable content region scrolls independently while the header and
-footer remain visible. Metric cards are single links to
-existing inspection flows. With no sessions and
-no resources the whole page collapses into one combined empty state instead of
-one per card. Runtime controls continue to require the existing plan review.
+The sidebar also contains Workspaces / 工作区, Operations / 操作记录, and
+Settings / 设置. Workspaces handles the catalogue,
+recovery, exact session closure, and access to advanced task and dependency
+controls. Runtime Diagnostics stays addressable at \`/resources\` and has a
+workspace-scoped entry on the session page. Application actions show their
+accepted outcomes in the same view and link to Operations.
 
-## Navigation vocabulary
-
-Top-level navigation is Workbench / 工作台, Workspaces / 工作区,
-Runtime resources / 运行资源, and Operations / 操作记录. Workbench summarizes
-current state; Workspaces organizes session-level inspection; Runtime resources
-shows physical processes and containers across workspaces. Operations includes
-both in-progress actions and completed outcomes, so it is not labeled History.
-The Workspaces navigation count explicitly uses session units. Within a
-workspace, the scoped Resources / 资源 tab retains its shorter label. Existing
-URL paths remain unchanged.
+Desktop layouts put the selected application's details next to the table.
+Narrow layouts show the details at full content width and restore focus and
+scroll position on return. Logs open at \`/applications/:sessionID/:target/logs\`.
+The breadcrumb returns to the list with the same search, workspace and status
+filters. Older log URLs redirect to the exact application log page.
 
 ## Daily diagnosis flow
 
@@ -207,18 +197,11 @@ substring match. Lists show the matched/total count and a clear-search control.
 Resources additionally use `kind=process|container` and `sort=memory|cpu`;
 numeric sorts put unavailable samples last and do not modify inventory order.
 
-Service/task selection is scoped to the exact session and tab and clears on tab
-changes. Hidden selections are counted explicitly and can be cleared. Every
-mutation still requires a fresh session and plan review. Declared external ports
-have a direct review action; no selection or runtime execution is implied by
-opening that review. Task lists omit service-only metric and port columns.
-
-Workbench attention combines connection issues with failures, blocked nodes,
-external-port conflicts and error diagnostics from fresh snapshots. Normal
-stopped/unrun nodes are not failures. Task failures describe their current
-snapshot state, not an inferred recent event or historical incident. Attention
-links filter the correct services/tasks tab; resource rankings link to the
-physical resource. A healthy attention region collapses into a compact summary.
+Application batch selection starts from an exact session and retains the count
+of items outside the current filter. Task and dependency selection is scoped to
+the corresponding session tab. Mutations require a fresh session and plan
+review. Application details expose release review for an occupied declared port
+when the session offers it.
 
 Logs support text/stream filters and copying the visible retained output.
 Scrolling upward freezes the view while collection continues; the new-entry

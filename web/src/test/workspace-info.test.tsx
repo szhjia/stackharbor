@@ -23,14 +23,16 @@ it("session details retain the full workspace and terminal identity outside the 
   await userEvent.keyboard("{Escape}");
   expect(screen.queryByText("Session details")).not.toBeInTheDocument();
 });
-it("workspace rows keep terminal identity visible and the hover card open across inventory refresh", async () => {
+it("workspace rows keep terminal identity in the session popover across inventory refresh", async () => {
   const props = {sessions: [session], now: Date.now()};
   const view = render(<MemoryRouter><Workspaces {...props} /></MemoryRouter>);
-  expect(screen.getByText("Foreground session")).toBeVisible();
-  expect(screen.getByText("1234")).toBeVisible();
+  expect(screen.queryByText("Foreground session")).not.toBeInTheDocument();
+  expect(screen.queryByText("1234")).not.toBeInTheDocument();
   expect(screen.queryByText("/projects/workspace")).not.toBeInTheDocument();
   await userEvent.hover(screen.getByRole("button", {name: "Session details: full-session-identifier"}));
   expect(await screen.findByText("Session details")).toBeVisible();
+  expect(screen.getByText("Foreground session")).toBeVisible();
+  expect(screen.getByText("1234")).toBeVisible();
   view.rerender(<MemoryRouter><Workspaces {...props} sessions={structuredClone(props.sessions)} now={props.now + 3000} /></MemoryRouter>);
   expect(screen.getByText("Session details")).toBeVisible();
 });

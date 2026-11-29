@@ -15,12 +15,94 @@
 .desktop-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2-5); }
 .desktop-section ul { padding-left: var(--space-5); list-style: disc; }
 .workspace-catalogue { display: grid; gap: var(--space-3-5); }
-.workspace-catalogue-form { display: flex; gap: var(--space-2-5); flex-wrap: wrap; align-items: end; }
+.workspace-catalogue > .section-heading { flex-wrap: wrap; }
+.workspace-catalogue-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-2-5);
+  padding: var(--space-3-5);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--muted);
+}
+.workspace-catalogue-form > p { flex-basis: 100%; }
 .workspace-catalogue-form label { flex: 1 1 var(--ownership-width); display: grid; gap: var(--space-1-5); }
+.workspace-catalogue-toolbar, .workspace-catalogue-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2-5);
+}
+.workspace-catalogue-toolbar { justify-content: space-between; }
+.workspace-catalogue-search { flex: 1 1 var(--ownership-width); max-inline-size: var(--filter-width); min-inline-size: 0; }
+.workspace-catalogue-search input { flex: 1; scroll-margin-block-start: var(--content-scroll-offset); }
+.workspace-catalogue-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-5);
+  min-inline-size: 0;
+}
+.workspace-catalogue-summary > div {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+.workspace-catalogue-summary dt { flex-shrink: 0; }
+.workspace-catalogue-summary dd { overflow-wrap: anywhere; }
 .desktop-section .workspace-catalogue-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2-5); }
-.workspace-catalogue-item { border: var(--border-width) solid var(--border); border-radius: var(--radius-md); padding: var(--space-3-5); display: grid; gap: var(--space-2-5); }
-.workspace-catalogue-identity { display: flex; gap: var(--space-2-5); align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
-.workspace-catalogue-meta { color: var(--muted-foreground); font-size: var(--type-sm); }
+.workspace-catalogue-item { container: workspace-card / inline-size; }
+.workspace-catalogue-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: var(--space-3-5) var(--space-4);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+.workspace-catalogue-identity { display: grid; gap: var(--space-1); }
+.workspace-catalogue-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2-5);
+}
+.workspace-catalogue-title h3 {
+  min-inline-size: 0;
+  font-size: var(--type-lg);
+  font-weight: var(--font-weight-heading);
+  line-height: var(--leading-md);
+}
+.workspace-catalogue-path { color: var(--muted-foreground); font-size: var(--type-md); }
+.workspace-catalogue-meta {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  align-items: baseline;
+}
+:is(.workspace-catalogue-summary, .workspace-catalogue-meta) {
+  margin: 0;
+  font-size: var(--type-md);
+  line-height: var(--leading-sm);
+}
+:is(.workspace-catalogue-summary, .workspace-catalogue-meta) dt { color: var(--muted-foreground); }
+:is(.workspace-catalogue-summary, .workspace-catalogue-meta) dd { margin: 0; }
+.workspace-catalogue-meta dd { overflow-wrap: anywhere; }
+@variant workspace-card-wide {
+  .workspace-catalogue-card {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: center;
+    column-gap: var(--space-6);
+  }
+  .workspace-catalogue-card:has(> .workspace-catalogue-meta) {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) max-content;
+  }
+  .workspace-catalogue-card > :not(header, dl, footer) { grid-column: 1 / -1; }
+  .workspace-catalogue-card > footer { grid-column: -2; justify-content: flex-end; }
+}
 @variant mobile { .desktop-facts { grid-template-columns: 1fr; gap: var(--space-1); } .desktop-facts dd { margin-bottom: var(--space-2); } .desktop-section { padding: var(--space-4); } }
 
 .desktop-agreement-link { display: inline; height: auto; padding: 0; vertical-align: baseline; font-size: inherit; line-height: inherit; text-decoration: underline; }

@@ -99,9 +99,37 @@ it("shows a failed status refresh and retains the unknown mutation guard", async
 
 it("never opens native setup or system commands in an ordinary browser", () => {
   delete window.__STACKHARBOR_DESKTOP__;
-  render(<DesktopGate><p>Browser console</p></DesktopGate>);
+  render(<DesktopGate><p>Browser console</p><DesktopSettings /></DesktopGate>);
   expect(screen.getByText("Browser console")).toBeVisible();
+  const integrations = screen.getByRole("region", { name: "Desktop integrations" });
+  expect(within(integrations).getByText(/CLI and agent skill installation.*background engine permissions/)).toBeVisible();
+  expect(within(integrations).queryByRole("button")).not.toBeInTheDocument();
   expect(desktop.status).not.toHaveBeenCalled();
+});
+
+it("opens native integrations from the console settings route", async () => {
+  const setupStatus = {...completed, autostart: {enabled: false, status: "requiresApproval"}};
+  vi.mocked(desktop.status).mockResolvedValue(setupStatus);
+  vi.spyOn(api, "inventory").mockImplementation(() => new Promise(() => {}));
+  vi.spyOn(api, "workspaces").mockResolvedValue({workspaces: []});
+  render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", {name: "Settings"}));
+  const integrations = await screen.findByRole("region", {name: "Desktop integrations"});
+  const appearance = screen.getByRole("combobox", {name: "Appearance"});
+  expect(appearance.compareDocumentPosition(integrations) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(integrations).getByText(completed.cli_path)).toBeVisible();
+  expect(within(integrations).getByText(completed.skill_path)).toBeVisible();
+  expect(within(integrations).getByText("Approval required")).toBeVisible();
+  expect(within(integrations).getByRole("button", {name: "Repair integrations"})).toBeEnabled();
+});
+
+it("shows paths restored by the startup check in desktop settings", async () => {
+  const restored = "/home/user/.claude/skills/stackharbor";
+  vi.mocked(desktop.status).mockResolvedValue({ ...completed, restored_paths: [restored] });
+  render(<DesktopGate><DesktopSettings /></DesktopGate>);
+  expect(await screen.findByText("Restored desktop integrations")).toBeVisible();
+  expect(screen.getByText(restored)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Desktop integrations" })).toBeVisible();
 });
 
 it("offers explicit preview states without installing or simulating success", async () => {

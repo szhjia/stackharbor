@@ -40,14 +40,49 @@
       await invoke('desktop_unsubscribe', {id: subscription});
       window.__TAURI_INTERNALS__.unregisterCallback(first);
       checks.push('native-stream-unsubscribe');
+    } else if (__SMOKE_PHASE__ === 'recover') {
+      const status = await invoke('desktop_status');
+      check(status.complete && status.path_blocks_written && status.conflicts.length === 0 && status.issues.length === 0, 'startup-restores-verified-missing-integrations');
+      const checked = await invoke('desktop_status');
+      check(checked.complete && !checked.restored_paths?.length, 'recovery-is-idempotent');
+    } else if (__SMOKE_PHASE__ === 'restart') {
+      const status = await invoke('desktop_status');
+      check(status.complete && status.conflicts.length === 0 && status.issues.length === 0, 'restart-verifies-externally-linked-skill');
+      const reply = await invoke('desktop_request', {method: 'GET', path: '/api/v1/workspaces'});
+      const workspaces = JSON.parse(reply.body).data?.workspaces ?? [];
+      const clean = workspaces.find(item => item.root.endsWith('/recovery-clean'));
+      const legacy = workspaces.find(item => item.root.endsWith('/recovery-legacy'));
+      check(clean?.state === 'offline' && clean.recovery?.state === 'recovered' && !clean.session, 'reboot-recovery-clears-only-verified-workspace');
+      check(legacy?.state === 'recovery_required' && legacy.recovery?.findings.some(item => item.code === 'scope_unavailable'), 'legacy-recovery-record-stays-blocked');
+      history.pushState(null, '', '/workspaces');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      const openButton = root => [...document.querySelectorAll('.workspace-catalogue-item')]
+        .find(item => item.querySelector('.workspace-catalogue-path')?.textContent === root)
+        ?.querySelector('.desktop-actions button:last-child');
+      const deadline = performance.now() + 10000;
+      while ((!openButton(clean.root) || !openButton(legacy.root)) && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      check(openButton(clean.root)?.disabled === false && openButton(legacy.root)?.disabled === true, 'real-workspace-ui-reflects-recovery-result');
+      document.querySelector('.sidebar-footer a[href="/settings"]').click();
+      const settingsDeadline = performance.now() + 10000;
+      const integrationPaths = () => [...document.querySelectorAll('.desktop-maintenance .desktop-facts code')].map(code => code.textContent);
+      while (!integrationPaths().includes(status.cli_path) && performance.now() < settingsDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      check(integrationPaths().includes(status.cli_path) && integrationPaths().includes(status.skill_path), 'real-settings-show-native-integration-paths');
+      check(document.querySelectorAll('.desktop-maintenance .desktop-actions button').length === 4, 'real-settings-show-native-maintenance-controls');
     } else if (__SMOKE_PHASE__ === 'repair') {
       const status = await invoke('desktop_status');
+      check(!status.complete && status.conflicts.length === 1 && status.conflicts[0].path.endsWith('/.claude/skills/stackharbor'), 'changed-link-requires-explicit-migration');
       check(status.path_targets?.bash.endsWith('/.bash_profile') && !status.path_blocks_written, 'new-bash-file-previewed');
       const options = {acceptAgreement: true, agreementHash: status.agreement.hash, autoStart: false, migrateConflicts: false, pathTargets: status.path_targets};
       const oldBash = status.path_targets.bash.slice(0, -'.bash_profile'.length) + '.profile';
       const stale = await invoke('desktop_setup', {...options, pathTargets: {...status.path_targets, bash: oldBash}}).catch(error => String(error));
       check(typeof stale === 'string' && stale.includes('Refresh the setup preview'), 'stale-preview-refused');
-      const repaired = await invoke('desktop_setup', options);
+      const blocked = await invoke('desktop_setup', options);
+      check(!blocked.complete && blocked.conflicts.length === 1, 'repair-preserves-user-entry-without-migration');
+      const repaired = await invoke('desktop_setup', {...options, migrateConflicts: true});
       check(repaired.complete && repaired.path_blocks_written, 'repair-completes-after-switching-bash-profile');
     } else {
       const removed = await invoke('desktop_uninstall');

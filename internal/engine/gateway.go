@@ -1,17 +1,57 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/discovery"
 	"github.com/szhjia/stackharbor/internal/sessionapi"
 	"github.com/szhjia/stackharbor/internal/supervisor"
 	"github.com/szhjia/stackharbor/internal/web"
-	"net/http"
-	"strings"
-	"time"
 )
+
+// FollowWebObservations ties the engine's foreground cadence to the browser
+// stream. The public gateway still serves its own inventory and events, which
+// also include terminal-owned sessions.
+func (c *Client) FollowWebObservations(ctx context.Context, namespace string) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		retry := time.NewTicker(time.Second)
+		defer retry.Stop()
+		for ctx.Err() == nil {
+			c.readObservationEvents(ctx, namespace)
+			select {
+			case <-ctx.Done():
+				return
+			case <-retry.C:
+			}
+		}
+	}()
+	return cancel
+}
+
+func (c *Client) readObservationEvents(ctx context.Context, namespace string) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://engine/api/v1/events", nil)
+	if err != nil {
+		return
+	}
+	request.Header.Set("X-StackHarbor-Namespace", namespace)
+	// Use the identity-checked transport without the ordinary RPC timeout.
+	response, err := c.http.Transport.RoundTrip(request)
+	if err != nil {
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, response.Body)
+	}
+}
 
 func (s *Server) gateway(namespace string) *web.Gateway {
 	s.mu.Lock()
@@ -52,6 +92,9 @@ func (s *Server) workspaceAPI(namespace string, w http.ResponseWriter, r *http.R
 	}
 	var result any
 	switch r.URL.Path {
+	case "/api/v1/workspaces/recovery/check":
+		s.queueRecovery(namespace, request.Root)
+		result = map[string]any{"workspaces": s.catalogue(namespace)}
 	case "/api/v1/workspaces":
 		// Resolve the same GUI toolchain for registration/Compose validation.
 		// No registered project command is started by adding a root.

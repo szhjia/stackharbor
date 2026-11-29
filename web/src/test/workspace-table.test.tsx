@@ -4,7 +4,6 @@ import {expect, it} from "vitest";
 import type {Node, Session, Resource} from "../api/types";
 import {Workspaces} from "../pages/Workspaces";
 import {Resources} from "../pages/Resources";
-import {summarizeWorkspaceNodes} from "../lib/workspace-summary";
 import {PreferencesProvider} from "../lib/preferences";
 
 const metric = {known: false, partial: false, sampled_at: null, rss_bytes: null, cpu_percent: null, uptime_millis: null};
@@ -13,11 +12,11 @@ const node: Node = {id: "api", name: "API", project_id: "app", kind: "service", 
 const session: Session = {identity, root: "/projects/long-parent/api", terminal: "Terminal", tty: "/dev/ttys001", pid: 123, available: true, stale: false, last_seen: null, started_at: new Date().toISOString(), snapshot: {
   identity, revision: 1, observed_at: new Date().toISOString(), nodes: [node, {...node, id: "web", state: "blocked"}, {...node, id: "build", kind: "task", state: "failed"}, {...node, id: "test", kind: "task", state: "running"}], processes: [], containers: [], diagnostics: [],
 }};
-it("flattens workspace identity and node counts into individually readable columns", () => {
+it("shows session identity and health while keeping runtime node counts out of workspace management", () => {
   render(<MemoryRouter><Workspaces sessions={[session]} now={Date.now()} /></MemoryRouter>);
-  expect(screen.getAllByRole("columnheader").map(header => header.textContent)).toEqual(["Workspace", "Terminal", "PID", "Session", "Status", "Nodes", "Tasks", "Ready", "Issues", "Last seen"]);
+  expect(screen.getAllByRole("columnheader").map(header => header.textContent)).toEqual(["Workspace", "Status", "Session"]);
   const cells = within(screen.getAllByRole("row")[1]).getAllByRole("cell");
-  expect(cells.map(cell => cell.textContent).slice(0, 9)).toEqual(["api", "Terminal", "123", "session-a", "Live", "2", "2", "1", "2"]);
+  expect(cells.map(cell => cell.textContent)).toEqual(["api", "Live", "session-a"]);
   expect(within(cells[0]).getByRole("link", {name: session.root})).toHaveAttribute("href", "/workspaces/session-a");
   expect(screen.queryByText(session.root)).not.toBeInTheDocument();
   expect(screen.queryByText(session.tty!)).not.toBeInTheDocument();
@@ -26,27 +25,12 @@ it("flattens workspace identity and node counts into individually readable colum
     expect(screen.getByRole("link", {name: session.root})).toBeVisible();
   }
 });
-it("distinguishes an unavailable node snapshot from a known empty workspace", () => {
+it("distinguishes a missing snapshot from a connected workspace with no nodes", () => {
   render(<MemoryRouter><Workspaces sessions={[{...session, snapshot: undefined}, {...session, identity: {...identity, session_id: "empty"}, snapshot: {...session.snapshot!, nodes: []}}]} now={Date.now()} /></MemoryRouter>);
   const rows = screen.getAllByRole("row").slice(1);
-  expect(within(rows[0]).getAllByRole("cell").slice(5, 9).map(cell => cell.textContent)).toEqual(["Unknown", "Unknown", "Unknown", "Unknown"]);
-  expect(within(rows[1]).getAllByRole("cell").slice(5, 9).map(cell => cell.textContent)).toEqual(["0", "0", "0", "0"]);
-});
-it("labels non-task totals separately from probe-verified service readiness", () => {
-  const nodes: Node[] = [node, {...node, id: "unprobed", state: "started"}, {...node, id: "db", kind: "resource", state: "available"}, {...node, id: "task", kind: "task", state: "succeeded"}];
-  expect(summarizeWorkspaceNodes(nodes)).toEqual({services: 3, tasks: 1, runningServices: 1, abnormal: 0});
-  render(<MemoryRouter><Workspaces sessions={[{...session, snapshot: {...session.snapshot!, nodes}}]} now={Date.now()} /></MemoryRouter>);
-  expect(screen.getByRole("columnheader", {name: "Nodes"})).toBeVisible();
-  expect(screen.getByRole("columnheader", {name: "Ready"})).toBeVisible();
-  expect(screen.getByText(/Node totals include services and registered resources/)).toBeVisible();
+  expect(within(rows[0]).getByText("stale")).toBeVisible();
+  expect(within(rows[1]).getByText("Live")).toBeVisible();
   expect(screen.queryByRole("button", {name: /close selected/i})).not.toBeInTheDocument();
-});
-it("counts health and identity problems as abnormal nodes without counting healthy or transitional states", () => {
-  const states = ["failed", "error", "blocked", "unready", "unavailable", "unhealthy", "unknown", "running", "available", "started", "succeeded", "stopped", "waiting", "starting", "stopping", "checking", "running-task", "verifying"];
-  const nodes = states.map(state => ({...node, id: state, state}));
-  expect(summarizeWorkspaceNodes(nodes)?.abnormal).toBe(7);
-  render(<MemoryRouter><Workspaces sessions={[{...session, snapshot: {...session.snapshot!, nodes}}]} now={Date.now()} /></MemoryRouter>);
-  expect(within(screen.getAllByRole("row")[1]).getAllByRole("cell")[8]).toHaveTextContent(/^7$/);
 });
 it("shows compact workspace names in resources without duplicating shared physical rows", () => {
   const second = {...session, root: "/other/api", identity: {...identity, session_id: "session-b"}};

@@ -1,9 +1,12 @@
 /* Canonical visual values. See web/DESIGN_SYSTEM.md. */
-/* CSS variables cannot drive media queries; variants keep boundaries here. */
+/* CSS variables cannot drive media or container queries; variants keep boundaries here. */
 @custom-variant mobile (@media (width <= 640px));
 @custom-variant desktop (@media (width > 640px));
 @custom-variant compact (@media (width <= 900px));
 @custom-variant summary-stack (@media (width <= 760px));
+@custom-variant workspace-card-wide (@container workspace-card (inline-size >= 60rem));
+@custom-variant application-split (@container applications (inline-size >= 960px));
+@custom-variant application-stack (@container applications (inline-size <= 560px));
 @theme inline {
   --radius-control-xs: var(--control-radius-xs);
   --radius-control-sm: var(--control-radius-sm);
@@ -82,11 +85,14 @@
   --ring: #318781;
   --radius: 0.45rem;
   --radius-panel: 8px;
-  --sidebar: #e8f0f4;
+  --sidebar: #fff;
   --sidebar-foreground: #243b4a;
-  --sidebar-accent: #c9dde5;
-  --sidebar-accent-foreground: #173f4c;
-  --sidebar-border: #c7d6df;
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--accent-foreground);
+  --sidebar-border: #d9d9d9;
+  --console-canvas: #fafafa;
+  --admin-table-head: #f2f2f2;
+  --admin-table-border: var(--sidebar-border);
   --caution: #8a6016;
   --log-surface: #223c50;
   --log-foreground: #edf4f8;
@@ -172,34 +178,26 @@
   --tracking-label: 0.04em;
   --tracking-stat: -.03em;
   --auth-mark: 48px;
-  /* Data channel for workbench ranking bars; rows override it inline. */
-  --bar: 0%;
   /* Shell, content, table and overlay dimensions. */
   --viewport-min-width: 320px;
-  --sidebar-expanded-width: 224px;
-  --mobile-nav-min-width: 94px;
-  --header-height: 56px;
-  --nav-row: 38px;
+  --sidebar-expanded-width: 192px;
+  --mobile-nav-min-width: max(82px, 6.75em);
+  --header-height: 52px;
+  --nav-row: 36px;
+  --admin-table-top: 0px;
+  --admin-table-min-height: 16rem;
+  --admin-table-embedded-max-height: 60dvh;
   --filter-width: 330px;
   --metric-min-width: 106px;
   --ownership-width: 220px;
   --table-detail-min-width: 700px;
   --resource-table-min-width: 840px;
-  --workspace-table-min-width: 1040px;
-  --workspace-column-name: 16%;
-  --workspace-column-terminal: 12%;
-  --workspace-column-pid: 7%;
-  --workspace-column-session: 10%;
-  --workspace-column-connection: 10%;
-  --workspace-column-count: 7%;
-  --workspace-column-running: 10%;
-  --workspace-column-abnormal: 10%;
-  --workspace-column-observed: 11%;
+  --workspace-column-session: 23%;
+  --workspace-column-connection: 23%;
   --workspace-path-width: 200px;
   --session-id-width: 88px;
   --info-popover-width: 340px;
   --viewport-gutter: var(--space-6);
-  --workbench-memory-height: 400px;
   --log-source-width: 180px;
   --auth-page-width: var(--dialog-max-width);
   --dialog-max-width: 650px;
@@ -217,7 +215,6 @@
   --ownership-compact-width: 180px;
   --auth-icon: 38px;
   --port-select-width: 260px;
-  --sidebar-compact-width: 185px;
   --touch-target: 44px;
   --table-min-width: 600px;
   --session-summary-width: 110px;
@@ -226,7 +223,7 @@
   --table-port-width: 70px;
   --table-cpu-width: 65px;
   --table-value-width: 100px;
-  --sidebar-collapsed: 72px;
+  --sidebar-collapsed: 64px;
   --content-scroll-offset: 80px;
   --dialog-max-height: 90dvh;
   --observation-columns: 1fr 1.4fr 1.4fr;
@@ -280,4 +277,7 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
+  --console-canvas: var(--background);
+  --admin-table-head: var(--muted);
+  --admin-table-border: var(--border);
 }

@@ -27,11 +27,18 @@ reversible PATH block. Bash follows its existing login profile in startup order
 block. A dangling Bash profile link is left in place and Bash's next available
 profile is considered. Setup verifies the written blocks by inspecting files.
 Run `command -v stackharbor` in a new login shell to verify the effective PATH
-and compare the output with the CLI path in setup. Existing unowned integration
-files, directories and dangling symlinks are conflicts;
-only an explicitly accepted, backed-up migration may replace them. A partially
-completed setup records its stage and can be repaired; success requires verified
-CLI and skill integrations.
+and compare the output with the CLI path in setup. An existing skill with the
+same complete file tree as the bundled skill can satisfy setup in place. Codex
+and Claude links can also be reused when they resolve to that same skill.
+Reused entries stay under their existing ownership. Other unowned entries,
+including dangling links, require an explicitly accepted, backed-up migration.
+A partially completed setup records its stage and can be repaired.
+
+After a completed installation, opening the app or checking its status restores
+missing recorded integrations whose contents can be verified against the current
+bundle. This covers the matching signed CLI cache, managed CLI and skill paths,
+and eligible shell profiles created by the app. Settings shows the restored paths.
+Existing files with different contents remain available for explicit repair.
 
 The bundle ID is `com.xahacktech.stackharbor`. The user LaunchAgent label is
 `com.xahacktech.stackharbor.engine`, registered through SMAppService without sudo
@@ -75,10 +82,16 @@ legacy terminal owners only.
 
 The engine exits after 60 seconds without owned processes, in-flight operations
 or connected clients. Optional login startup never replays project starts.
-Computer restart does not automatically start services. An unclean engine exit
-marks recorded workspaces `recovery_required`; it does not adopt old processes,
-replay accepted writes or restart projects. Keep the reported identities and
-resolve the recovery explicitly before another launch.
+Computer restart leaves project services stopped. After an unclean engine exit,
+StackHarbor checks pending workspaces in the background. It can restore the
+ability to open a workspace after a verified system reboot, using the workspace
+directories and ports recorded with the previous session. A passing check clears
+the recovery record without starting a session or replaying any operation.
+
+The Workspaces page shows what needs review and can repeat the check. Surviving
+processes, occupied ports, uncertain observations, older records without a saved
+scope, and unverified Docker or task effects keep the workspace blocked. A restart
+of the engine in the same OS boot also requires explicit review.
 
 Inspect an unclean workspace with the matching cached CLI:
 

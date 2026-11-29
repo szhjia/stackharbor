@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/process"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -48,17 +50,29 @@ func (s *Server) recoveryPlan(r *http.Request, root, namespace string) (Recovery
 		return RecoveryPlan{}, &control.APIError{Code: "not_found", Message: "Workspace has no pending recovery"}
 	}
 	raw, _ := json.Marshal(entry.Attempts)
+	attempts := maps.Clone(entry.Attempts)
+	s.state.mu.Unlock()
+	plan := RecoveryPlan{Root: request.Root, Namespace: request.Namespace, Processes: observeRecoveryProcesses(r.Context(), process.NewReader(), attempts), RequiresManualReview: true, Warnings: []string{"An unclean engine may have missed descendants. Only recorded, identity-verified processes can be stopped. Review unknown processes before acknowledging recovery.", "Stop sends TERM, then KILL after a 5-second grace period, only to identities shown in this plan."}}
+	view, _ := json.Marshal(plan.Processes)
+	sum := sha256.Sum256(append(raw, view...))
+	plan.PlanID = fmt.Sprintf("%x", sum)
+	return plan, nil
+}
+
+func observeRecoveryProcesses(ctx context.Context, reader process.Reader, attempts map[string]attempt) []RecoveryProcess {
 	ids := map[model.ProcessIdentity]bool{}
-	for _, a := range entry.Attempts {
+	for _, a := range attempts {
 		for _, p := range a.Processes {
 			ids[p] = true
 		}
 	}
-	s.state.mu.Unlock()
-	plan := RecoveryPlan{Root: request.Root, Namespace: request.Namespace, Processes: []RecoveryProcess{}, RequiresManualReview: true, Warnings: []string{"An unclean engine may have missed descendants. Only recorded, identity-verified processes can be stopped. Review unknown processes before acknowledging recovery.", "Stop sends TERM, then KILL after a 5-second grace period, only to identities shown in this plan."}}
-	reader := process.NewReader()
+	found := make([]RecoveryProcess, 0, len(ids))
 	for id := range ids {
-		p, e := reader.Read(r.Context(), id.PID)
+		if id.PID <= 0 || id.CreatedMillis <= 0 {
+			found = append(found, RecoveryProcess{id, "unknown"})
+			continue
+		}
+		p, e := process.ReadIdentity(ctx, reader, id.PID)
 		state := "unknown"
 		if e == nil {
 			if p.Identity != id {
@@ -71,13 +85,16 @@ func (s *Server) recoveryPlan(r *http.Request, root, namespace string) (Recovery
 		} else if errors.Is(e, os.ErrNotExist) {
 			state = "gone"
 		}
-		plan.Processes = append(plan.Processes, RecoveryProcess{id, state})
+		found = append(found, RecoveryProcess{id, state})
 	}
-	sort.Slice(plan.Processes, func(i, j int) bool { return plan.Processes[i].Identity.PID < plan.Processes[j].Identity.PID })
-	view, _ := json.Marshal(plan.Processes)
-	sum := sha256.Sum256(append(raw, view...))
-	plan.PlanID = fmt.Sprintf("%x", sum)
-	return plan, nil
+	sort.Slice(found, func(i, j int) bool {
+		a, b := found[i].Identity, found[j].Identity
+		if a.PID == b.PID {
+			return a.CreatedMillis < b.CreatedMillis
+		}
+		return a.PID < b.PID
+	})
+	return found
 }
 func (s *Server) recovery(w http.ResponseWriter, r *http.Request) (any, error) {
 	if r.Method == "GET" {
@@ -143,22 +160,15 @@ func (s *Server) recovery(w http.ResponseWriter, r *http.Request) (any, error) {
 		key := workspaceKey(plan.Namespace, plan.Root)
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.hosts[key] != nil {
+		if s.hosts[key] != nil || s.opening[key] != nil {
 			return nil, &control.APIError{Code: "operation_conflict", Message: "Close the current workspace session before acknowledging recovery"}
 		}
 		s.state.mu.Lock()
 		defer s.state.mu.Unlock()
-		entry := s.state.entries[key]
-		entry.Attempts = map[string]attempt{}
-		entry.Mutation = false
-		entry.MutationAction = ""
-		entry.MutationTargets = nil
-		entry.RecoveryRequired = false
-		entry.Record.State = "offline"
-		entry.Record.Issues = nil
-		if err = s.state.saveLocked(); err != nil {
+		if err = s.clearRecoveryLocked(key); err != nil {
 			return nil, err
 		}
+		delete(s.recoveryChecks, key)
 		return map[string]bool{"recovered": true}, nil
 	default:
 		return nil, &control.APIError{Code: "invalid_request", Message: "Recovery action must be stop or acknowledge"}

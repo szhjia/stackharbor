@@ -13,7 +13,7 @@ export function restoreDesktopRoute() {
   if (!namespace || location.pathname !== "/" || location.search || location.hash) return;
   try {
     const path = localStorage.getItem(key(namespace));
-    if (path && path.length < 4096 && /^\/(?:workspaces(?:\/[^?#]*)?|resources|operations|settings)?(?:\?[^#]*)?$/.test(path))
+    if (path && path.length < 4096 && /^\/(?:applications\/[^/?#]+\/[^/?#]+\/logs|workspaces(?:\/[^?#]*)?|resources|operations|settings)?(?:\?[^#]*)?$/.test(path))
       history.replaceState(history.state, "", path);
   } catch { /* A fresh window remains usable without stored navigation. */ }
 }

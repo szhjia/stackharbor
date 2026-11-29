@@ -1,14 +1,13 @@
 import { usePreferences } from "../lib/preferences";
-import { matchRoutes, Outlet, useLocation, useNavigate, useOutletContext, useSearchParams } from "react-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, matchRoutes, Outlet, useLocation, useNavigate, useNavigationType, useOutletContext, useSearchParams } from "react-router";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import brandMark from "../assets/stackharbor-favicon.png";
-import { consoleRoutes, workspacePath } from "../routes";
+import { applicationListParams, applicationPath, consoleRoutes, workspacePath } from "../routes";
 import { api, ApiFailure, actionableError, newKey } from "../api/client";
-import { controllable, type Inventory, type Session } from "../api/types";
+import { controllable, type Inventory, type Node, type Session } from "../api/types";
 import { useEvents } from "../api/events";
 import type { ActionRequest } from "../pages/WorkspaceDetail";
-import type { Tracked } from "../pages/Operations";
 import { PlanDialog, type Planned } from "../components/PlanDialog";
 import { Notice } from "../components/Notice";
 import { Button } from "../components/ui/button";
@@ -16,8 +15,12 @@ import { Skeleton } from "../components/ui/skeleton";
 import { Sidebar } from "./Sidebar";
 import { AppHeader } from "./AppHeader";
 import { AppContent } from "./AppContent";
-import { readTrackedOperations, rememberTrackedOperations } from "../lib/operation-tracking";
+import { readTrackedOperations, rememberTrackedOperations, type TrackedOperation } from "../lib/operation-tracking";
+import { operationKey } from "../lib/operation-query";
+import { applicationKey, workspaceName } from "../lib/applications";
 import { useConsoleNotifications } from "../lib/console-notifications";
+import { workspaceCatalogueQuery } from "../desktop/workspace-query";
+import { isDesktop } from "../desktop/bridge";
 
 export interface ConsoleContext {
   data: Inventory;
@@ -25,12 +28,16 @@ export interface ConsoleContext {
   current?: Session;
   sessionID?: string;
   status: string;
+  inventoryUnavailable: boolean;
   planning: boolean;
   requestPlans: (requests: ActionRequest[]) => Promise<void>;
-  tracked: Tracked[];
+  tracked: TrackedOperation[];
+  unknownApplicationTargets: ReadonlySet<string>;
   setError: (error: string) => void;
   tab: string;
   logTarget?: string;
+  logApplication?: Node;
+  applicationLogReturn?: {session: string; target: string};
   onTabChange: (tab: string) => void;
   onTargetChange: (target: string) => void;
 }
@@ -41,12 +48,26 @@ export function AppShell() {
   const {t: tr} = usePreferences();
   const navigate = useNavigate();
   const route = useLocation();
+  const navigationType = useNavigationType();
   const matched = matchRoutes(consoleRoutes, route)?.at(-1);
   const page = matched?.route.handle.page ?? "Page not found";
-  const tab = matched?.route.handle.tab ?? "services";
+  const tab = matched?.route.handle.tab ?? "session";
   const sessionID = matched?.params.sessionID;
+  const isApplicationLogs = page === "Applications" && tab === "logs";
   const [search, setSearch] = useSearchParams();
-  const logTarget = sessionID && tab === "logs" ? search.get("target") ?? "" : undefined;
+  const logTarget = sessionID && tab === "logs"
+    ? isApplicationLogs ? matched?.params.target : search.get("target") ?? ""
+    : undefined;
+  const logSource = useRef<{key: string; session: string; target: string} | undefined>(undefined);
+  const listKey = route.state?.applicationListKey;
+  const source = logSource.current;
+  const applicationLogReturn = route.pathname === "/" && navigationType === "POP" && source?.key === route.key
+    ? source : undefined;
+  useLayoutEffect(() => {
+    if (!isApplicationLogs) return;
+    logSource.current = typeof listKey === "string" && sessionID && logTarget
+      ? {key: listKey, session: sessionID, target: logTarget} : undefined;
+  }, [isApplicationLogs, listKey, sessionID, logTarget]);
   const cache = useQueryClient();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try { return localStorage.getItem("stackharbor.sidebar-collapsed") === "true"; }
@@ -62,11 +83,13 @@ export function AppShell() {
   const [authError, setAuthError] = useState("");
   const authStarted = useRef(false);
   const [plans, setPlans] = useState<Planned[]>();
+  const [planFromApplications, setPlanFromApplications] = useState(false);
   const [planning, setPlanning] = useState(false);
   const planningRef = useRef(false);
   const [error, setError] = useState("");
   const [results, setResults] = useState<string[]>([]);
-  const [tracked, setTracked] = useState<Tracked[]>(readTrackedOperations);
+  const [tracked, setTracked] = useState(readTrackedOperations);
+  const [unknownApplicationTargets, setUnknownApplicationTargets] = useState<Set<string>>(() => new Set());
   useEffect(() => rememberTrackedOperations(tracked), [tracked]);
   useEffect(() => {
     if (authStarted.current) return;
@@ -99,24 +122,30 @@ export function AppShell() {
     if (inventory.error instanceof ApiFailure && inventory.error.status === 401)
       expire();
   }, [inventory.error, expire]);
-  const status = useEvents(
-    auth === "ready",
-    inventory.data?.event_cursor,
-    sessionID !== undefined && logTarget !== undefined
-      ? { session: sessionID, target: logTarget }
-      : undefined,
-    expire,
-  );
   const data = inventory.data;
+  const inventoryUnavailable = Boolean(inventory.error || data?.collection_error);
+  const catalogue = useQuery({
+    ...workspaceCatalogueQuery,
+    enabled: auth === "ready" && (isDesktop() || data?.capabilities?.includes("workspace_catalogue") === true),
+  });
+  const recoveryCount = catalogue.data?.workspaces.filter(item => item.state === "recovery_required" && item.recovery?.state !== "checking").length ?? 0;
   const sessions = data?.sessions ?? [];
   const current = sessions.find((s) => s.identity.session_id === sessionID);
+  const logApplication = isApplicationLogs ? current?.snapshot?.nodes.find(node => node.kind === "service" && node.id === logTarget) : undefined;
+  const logSelection = sessionID && logTarget !== undefined && (!isApplicationLogs || (logApplication && current?.identity.capabilities.includes("logs")))
+    ? {session: sessionID, target: logTarget} : undefined;
+  const status = useEvents(auth === "ready", data?.event_cursor, logSelection, expire);
+  const applicationName = logApplication && (logApplication.name || logApplication.id);
   useEffect(() => {
-    const workspace = current?.root.split("/").filter(Boolean).at(-1);
-    const section = tab === "services" ? "" : `${tr(tab[0].toUpperCase() + tab.slice(1))} · `;
-    document.title = `${workspace ? section + workspace : tr(page)} · StackHarbor`;
-  }, [page, current?.root, tab, tr]);
+    const workspace = current && workspaceName(current.root);
+    const section = tab === "session" ? "" : `${tr(tab[0].toUpperCase() + tab.slice(1))} · `;
+    const title = isApplicationLogs ? applicationName ? tr("Logs for {name}", {name: applicationName}) : tr("Logs")
+      : workspace ? section + workspace : tr(page);
+    document.title = `${title} · StackHarbor`;
+  }, [page, current?.root, tab, tr, isApplicationLogs, applicationName]);
   useEffect(() => {
-    document.getElementById("main")?.scrollIntoView?.({block: "start"});
+    if (route.pathname !== "/" || (!route.state?.logTarget && !applicationLogReturn))
+      document.getElementById("main")?.scrollIntoView?.({block: "start"});
   }, [route.pathname]);
   const requestPlans = useCallback(async (requests: ActionRequest[]) => {
     if (planningRef.current || requests.length === 0) return;
@@ -125,7 +154,7 @@ export function AppShell() {
     setError("");
     setResults([]);
     try {
-      if (requests.some((r) => !controllable(r.session)))
+      if (inventoryUnavailable || requests.some((r) => !controllable(r.session)))
         throw new Error("Refresh this session before planning.");
       const out = await Promise.allSettled(
         requests.map(async (r) => ({
@@ -149,22 +178,42 @@ export function AppShell() {
           );
       });
       if (failures.length) setError(failures.join(" · "));
-      if (valid.length) setPlans(valid);
+      if (valid.length) {
+        setPlanFromApplications(page === "Applications");
+        setPlans(valid);
+      }
     } catch (e) {
       setError(actionableError(e));
     } finally {
       planningRef.current = false;
       setPlanning(false);
     }
-  }, []);
+  }, [inventoryUnavailable, page]);
   async function submit() {
     if (!plans) return;
     const outcomes = await Promise.allSettled(
       plans.map(async (p) => {
-        const op = await api.submit(p.plan, newKey(p.plan));
+        const {session_id: session, targets} = p.plan;
+        let op;
+        try {
+          op = await api.submit(p.plan, newKey(p.plan));
+        } catch (cause) {
+          if (planFromApplications && cause instanceof ApiFailure && cause.code === "outcome_unknown") {
+            setUnknownApplicationTargets(previous => new Set([...previous, ...targets.map(target => applicationKey(session, target))]));
+          }
+          throw cause;
+        }
+        if (planFromApplications) {
+          setUnknownApplicationTargets(previous => {
+            const next = new Set(previous);
+            for (const target of targets) next.delete(applicationKey(session, target));
+            return next;
+          });
+          cache.setQueryData(operationKey(op.session_id, op.id), op);
+        }
         setTracked((old) => [
           ...old.filter((t) => t.id !== op.id || t.session_id !== op.session_id),
-          { session_id: op.session_id, id: op.id },
+          { session_id: op.session_id, id: op.id, ...(planFromApplications ? {applicationTargets: targets} : {}) },
         ].slice(-100));
         return p.root + ": operation " + op.id + " accepted (" + op.state + ")";
       }),
@@ -174,7 +223,7 @@ export function AppShell() {
         ? r.value
         : plans[i].root + ": " + actionableError(r.reason),
     );
-    setResults(lines);
+    if (!planFromApplications) setResults(lines);
     void cache.invalidateQueries({ queryKey: ["operations"] });
     void cache.invalidateQueries({ queryKey: ["inventory"] });
     if (outcomes.some((r) => r.status === "rejected")) {
@@ -183,13 +232,13 @@ export function AppShell() {
           lines.join(" · "),
       );
     }
-    navigate("/operations");
+    if (!planFromApplications) navigate("/operations");
   }
   useConsoleNotifications({
     error,
     results,
     collectionError: data?.collection_error?.message,
-    partial: data?.partial && !data.collection_error,
+    partial: page !== "Applications" && data?.partial && !data.collection_error,
     inventoryError: inventory.error ? actionableError(inventory.error) : "",
     tr,
     setError,
@@ -222,19 +271,31 @@ export function AppShell() {
       </main>
     );
   const context: ConsoleContext | undefined = data ? {
-    data, sessions, current, sessionID, status,
-    planning, requestPlans, tracked, setError, tab, logTarget,
+    data, sessions, current, sessionID, status, inventoryUnavailable,
+    planning, requestPlans, tracked, unknownApplicationTargets, setError, tab, logTarget, logApplication, applicationLogReturn,
     onTabChange: (next) => { if (sessionID) navigate(workspacePath(sessionID, next)); },
     onTargetChange: (target) => setSearch(target ? {target} : {}, {replace: true}),
   } : undefined;
   return (
     <div className={sidebarCollapsed ? "console sidebar-collapsed" : "console"}>
       <a className="skip-link" href="#app-content">{tr("Skip to content")}</a>
-      <Sidebar page={page} sessionCount={sessions.length} collapsed={sidebarCollapsed} />
+      <Sidebar page={page} collapsed={sidebarCollapsed} />
       <main id="main" className="main">
-        <AppHeader sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} page={page} sessionID={sessionID} workspace={current?.root.split("/").filter(Boolean).at(-1)} tab={tab} status={status} refreshing={inventory.isFetching} onRefresh={() => void inventory.refetch()} />
+        <AppHeader sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} page={page} sessionID={sessionID}
+          workspace={current && workspaceName(current.root)} tab={tab} applicationName={applicationName} applicationList={isApplicationLogs && sessionID && logTarget ? {
+            to: applicationPath(applicationListParams(search)), state: {logSession: sessionID, logTarget},
+          } : undefined}
+          status={status} refreshing={inventory.isFetching} onRefresh={() => void inventory.refetch()} />
         <AppContent>
-          {page === "Settings" ? <Outlet /> : !context ? (
+          {page !== "Workspaces" && recoveryCount > 0 ? <Notice title={tr("Workspaces awaiting recovery: {count}", {count: recoveryCount})}>
+            <Button variant="outline" asChild><Link to="/workspaces">{tr("View workspace recovery")}</Link></Button>
+          </Notice> : null}
+          {page === "Settings" ? <Outlet /> : !context && inventory.error ? (
+            <Notice title={tr("Inventory unavailable")}>
+              <p>{tr(actionableError(inventory.error))}</p>
+              <Button variant="outline" disabled={inventory.isFetching} onClick={() => void inventory.refetch()}>{tr("Retry observation")}</Button>
+            </Notice>
+          ) : !context ? (
             <section aria-label={tr("Loading inventory")}>
               <Skeleton className="h-20 w-full" />
               <p>{tr("Waiting for the first successful inventory refresh…")}</p>

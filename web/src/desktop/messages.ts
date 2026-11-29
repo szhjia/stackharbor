@@ -9,9 +9,11 @@ export function desktopMessage(t: Translator, message: string): string {
   if (approval) return t("Background service requires macOS authorization ({status}); approve it in Login Items & Extensions, then resume setup", { status: desktopMessage(t, approval[1]) });
   const login = /^Login startup authorization is pending \((.+)\)$/.exec(message);
   if (login) return t("Login startup authorization is pending ({status})", { status: desktopMessage(t, login[1]) });
-  for (const prefix of ["Original backup preserved", "Modified entry preserved", "Unowned integration was preserved", "Integration did not verify", "Unsafe integration ancestor", "Unsafe integration parent", "Unsafe file", "Unsafe shell profile"]) {
+  for (const prefix of ["Original backup preserved", "Modified entry preserved", "Unowned integration was preserved", "Missing integration", "Integration did not verify", "Unsafe integration ancestor", "Unsafe integration parent", "Unsafe file", "Unsafe shell profile"]) {
     if (message.startsWith(`${prefix}: `)) return t(`${prefix}: {path}`, { path: message.slice(prefix.length + 2) });
   }
+  const restorePrefix = "Could not restore integration at ";
+  if (message.startsWith(restorePrefix)) return t("Could not restore integration at {detail}", { detail: message.slice(restorePrefix.length) });
   if (message.startsWith("error: ")) return t("Error: {detail}", { detail: t(message.slice(7)) });
   return t(message);
 }

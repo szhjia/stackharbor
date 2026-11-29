@@ -111,11 +111,16 @@ checks and rejection of cross-site Fetch Metadata remain enforced. Other local
 users and programs can access this local control surface; it is not an
 OS-user authentication boundary.
 
-Overview, Workspaces, Resources and Operations show actual session snapshots.
-Metrics with no measurement show Unknown. Managed foreground observation targets two seconds and background observation
-ten seconds, while process exits and operation completion remain event driven.
-Browser/legacy gateway discovery retains its own polling cadence. More than five seconds without a
-valid snapshot marks it stale and disables mutation. Legacy/unsupported sessions
+Applications shows each workspace service with its status, observed ports, web
+controls and logs. A listening port, an externally occupied port and an idle
+configured port have distinct labels. Workspaces handles workspace
+registration, recovery and session closure. Runtime Diagnostics shows the
+physical processes, containers and metrics. Missing measurements show Unknown.
+Managed observation targets two seconds while a browser or desktop event stream
+is open and ten seconds in the background. Process exits and operation completion
+remain event driven. Gateway discovery has a separate polling cadence. More
+than five seconds without a valid browser snapshot pauses controls. The app
+list shows the last observation time in the affected row. Legacy/unsupported sessions
 show read-only metadata. Logs, cursor gaps, transport loss, partial inventory,
 unknown submission outcomes and disappeared sessions remain explicit. Browser
 refresh can reuse a valid cookie; stream reconnection checks authentication and
@@ -207,12 +212,15 @@ See `web/vendor/shadcn/README.md` for stylesheet provenance and update checks.
 
 ## Browser navigation
 
-The console uses browser routes: `/` (Overview), `/workspaces`, `/resources`,
-and `/operations`. An exact foreground session has its own address at
-`/workspaces/:sessionId`, with `/tasks`, `/resources`, and `/logs` subpages.
-The log target is stored in the `target` query parameter. Menu and workspace
-links support bookmarks, direct loading, and opening in another tab. Reloading
-and browser Back/Forward restore the page from the URL. Ended session links
-show an explicit unavailable state rather than selecting another session.
-Unknown console paths show a page-not-found message; API and asset paths retain
-their existing error responses.
+The console opens on Applications (\`/\`). Search, workspace scope, status and
+the selected application's details are addressable in the URL. Application logs
+open at \`/applications/:sessionID/:target/logs\`, with a breadcrumb back to the
+filtered application list. \`/workspaces\` opens Workspaces. Exact session URLs
+(\`/workspaces/:sessionId\`) provide session closure, tasks, dependencies and
+session logs. The session page links to scoped Runtime Diagnostics
+(\`/resources\`), and \`/operations\` opens action outcomes.
+
+Existing service searches open the filtered application list. Service log
+bookmarks resolve to the exact application's logs. Exact session links report
+ended sessions, and browser Back, Forward and reload restore the selected route.
+Unknown console paths show a page-not-found message.

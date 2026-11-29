@@ -113,6 +113,7 @@ it("localizes catalogue actions, offline and recovery states and recovery guidan
   ] });
   render(<PreferencesProvider><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><WorkspaceCatalogue /></MemoryRouter></QueryClientProvider></PreferencesProvider>);
   expect(await screen.findByRole("heading", { name: "已配置工作区" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "添加工作区…" }));
   expect(screen.getByRole("textbox", { name: "工作区文件夹" })).toBeVisible();
   expect(screen.getByRole("button", { name: "选择文件夹…" })).toBeVisible();
   expect(screen.getByRole("button", { name: "刷新工作区目录" })).toBeVisible();
@@ -127,7 +128,11 @@ it("localizes catalogue actions, offline and recovery states and recovery guidan
 it("shows a localized default when the engine omits an automatically discovered configuration", async () => {
   vi.spyOn(api, "workspaces").mockResolvedValue({ workspaces: [{ root: "/projects/default", namespace: "personal", state: "offline" }] });
   render(<PreferencesProvider><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><WorkspaceCatalogue /></MemoryRouter></QueryClientProvider></PreferencesProvider>);
-  expect(await screen.findByText("命名空间：personal · 配置文件：自动检测")).toBeVisible();
+  const summary = await screen.findByLabelText("目录信息");
+  expect(within(summary).getByText("命名空间")).toBeVisible();
+  expect(within(summary).getByText("personal")).toBeVisible();
+  expect(within(summary).getByText("默认配置文件")).toBeVisible();
+  expect(within(summary).getByText("自动检测")).toBeVisible();
   expect(screen.queryByText(/\{workspace\}/)).not.toBeInTheDocument();
 });
 

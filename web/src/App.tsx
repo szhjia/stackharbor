@@ -9,7 +9,8 @@ import { DesktopGate, SetupPreview } from "./desktop/Setup";
 import { DesktopRouteState, restoreDesktopRoute } from "./desktop/route-state";
 
 const SettingsPage = lazy(() => import("./pages/SettingsPage").then(module => ({default: module.SettingsPage})));
-const WorkbenchPage = lazy(() => import("./pages/Workbench").then(module => ({default: module.WorkbenchPage})));
+const ApplicationsPage = lazy(() => import("./pages/Applications").then(module => ({default: module.ApplicationsPage})));
+const ApplicationLogsPage = lazy(() => import("./pages/ApplicationLogs").then(module => ({default: module.ApplicationLogsPage})));
 const WorkspacesPage = lazy(() => import("./pages/ConsolePages").then(module => ({default: module.WorkspacesPage})));
 const WorkspacePage = lazy(() => import("./pages/ConsolePages").then(module => ({default: module.WorkspacePage})));
 const ResourcesPage = lazy(() => import("./pages/ConsolePages").then(module => ({default: module.ResourcesPage})));
@@ -34,9 +35,9 @@ function RouteFallback() {
 function AppRoutes() {
   const pages = {
     Settings: <SettingsPage />,
-    Workbench: <WorkbenchPage />,
+    Applications: <ApplicationsPage />,
     Workspaces: <WorkspacesPage />,
-    "Runtime resources": <ResourcesPage />,
+    "Runtime diagnostics": <ResourcesPage />,
     Operations: <OperationsPage />,
     "Page not found": <NotFoundPage />,
   };
@@ -45,7 +46,8 @@ function AppRoutes() {
     children: consoleRoutes.map((route) => ({
       ...route,
       element: <Suspense fallback={<RouteFallback />}>
-        {route.path.includes(":sessionID") ? <WorkspacePage /> : pages[route.handle.page as keyof typeof pages]}
+        {route.handle.page === "Applications" && route.handle.tab === "logs" ? <ApplicationLogsPage />
+          : route.path.startsWith("/workspaces/") ? <WorkspacePage /> : pages[route.handle.page as keyof typeof pages]}
       </Suspense>,
     })),
   }]);

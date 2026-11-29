@@ -17,6 +17,10 @@ export interface WorkspaceEntry {
   state: string;
   session?: WorkspaceSession;
   issues?: string[];
+  recovery?: {
+    state: "checking" | "blocked" | "recovered";
+    findings?: { code: string; pid?: number; port?: number }[];
+  };
 }
 export interface WorkspaceCatalogue { workspaces: WorkspaceEntry[] }
 export interface Identity {
@@ -39,6 +43,7 @@ export interface Node {
   name: string;
   kind: string;
   state: string;
+  readiness_checked?: boolean;
   reason: string;
   ownership: string;
   allowed_actions: string[];

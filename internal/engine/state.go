@@ -24,6 +24,7 @@ type WorkspaceRecord struct {
 	Session   *supervisor.SessionInfo `json:"session,omitempty"`
 	Issues    []string                `json:"issues,omitempty"`
 	UpdatedAt time.Time               `json:"updated_at"`
+	Recovery  *RecoveryCheck          `json:"recovery,omitempty"`
 }
 type attempt struct {
 	Service   string                  `json:"service"`
@@ -37,6 +38,7 @@ type workspaceState struct {
 	Record           WorkspaceRecord    `json:"record"`
 	Attempts         map[string]attempt `json:"attempts"`
 	RecoveryRequired bool               `json:"recovery_required"`
+	RecoveryScope    *recoveryScope     `json:"recovery_scope,omitempty"`
 }
 type stateStore struct {
 	mu        sync.Mutex
@@ -87,6 +89,7 @@ func readState(dir string) (*stateStore, error) {
 			w.Attempts = map[string]attempt{}
 		}
 		w.Record.Session = nil
+		w.Record.Recovery = nil
 		w.Record.State = "offline"
 		if len(w.Attempts) > 0 || w.Mutation {
 			w.RecoveryRequired = true
@@ -161,6 +164,9 @@ func (j workspaceJournal) BeforeSubmit(request control.PlanRequest) error {
 	w.Mutation = true
 	w.MutationAction = request.Action
 	w.MutationTargets = append([]string{}, request.Targets...)
+	if w.RecoveryScope != nil && request.Port != 0 {
+		w.RecoveryScope.Ports = addRecoveryPort(w.RecoveryScope.Ports, request.Port)
+	}
 	return j.store.saveLocked()
 }
 

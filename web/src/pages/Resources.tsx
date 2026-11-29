@@ -115,6 +115,7 @@ export function Resources({
       columns={columns}
       label="resources"
       layout="resources"
+      fill
       empty={tr("No observed resources")}
       emptyDescription={tr("Observed processes and containers appear here. Try another resource type if this list is empty.")}
       searchText={r => [r.id, r.pid, r.container_id, r.kind, tr(r.kind === "process" ? "Process" : "Container"), ...r.references.flatMap(ref => [roots.get(ref.session_id) ?? ref.workspace_id, ref.session_id, ...ref.node_ids])].join(" ")}

@@ -6,10 +6,7 @@ import { DesktopSettings } from "../desktop/Setup";
 export function SettingsPage() {
   const {language, theme, fontSize, setLanguage, setTheme, setFontSize, t} = usePreferences();
   return <section className="route-page settings-page" aria-label={t("Settings")}>
-    <div className="settings-intro">
-      <h2>{t("General")}</h2>
-      <p>{t("Changes are saved automatically in this browser.")}</p>
-    </div>
+    <p className="caption">{t("Changes are saved automatically in this browser.")}</p>
     <Panel className="settings-panel">
       <div className="settings-row">
         <div className="settings-copy">

@@ -1,15 +1,14 @@
 import { usePreferences } from "../lib/preferences";
 import { Link } from "react-router";
-import { Layers, Network, Activity, LayoutDashboard, Settings } from "lucide-react";
+import { Layers, Activity, List, Settings } from "lucide-react";
 import brandMark from "../assets/stackharbor-mark.png";
 import { NavigationMenu, NavigationMenuList, NavigationMenuItem, NavigationMenuLink } from "../components/ui/navigation-menu";
 const navigation = [
-  {name: "Workbench", path: "/", icon: LayoutDashboard},
+  {name: "Applications", path: "/", icon: List},
   {name: "Workspaces", path: "/workspaces", icon: Layers},
-  {name: "Runtime resources", path: "/resources", icon: Network},
   {name: "Operations", path: "/operations", icon: Activity},
 ];
-export function Sidebar({page, sessionCount, collapsed}: {page: string; sessionCount: number; collapsed: boolean}) {
+export function Sidebar({page, collapsed}: {page: string; collapsed: boolean}) {
   const {t: tr} = usePreferences();
   return (
       <aside id="app-sidebar" className="sidebar">
@@ -32,9 +31,6 @@ export function Sidebar({page, sessionCount, collapsed}: {page: string; sessionC
                   >
                     <item.icon />
                     <span>{tr(item.name)}</span>
-                    {item.name === "Workspaces" ? (
-                      <small>{tr(sessionCount === 1 ? "{count} session" : "{count} sessions", {count: sessionCount})}</small>
-                    ) : null}
                   </Link>
                 </NavigationMenuLink>
               </NavigationMenuItem>

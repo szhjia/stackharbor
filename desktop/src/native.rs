@@ -62,7 +62,12 @@ fn configure_smoke() -> Result<(), String> {
         .ok_or("Invalid smoke token")?;
     let phase = value["phase"]
         .as_str()
-        .filter(|p| matches!(*p, "install" | "repair" | "uninstall"))
+        .filter(|p| {
+            matches!(
+                *p,
+                "install" | "recover" | "restart" | "repair" | "uninstall"
+            )
+        })
         .ok_or("Invalid smoke phase")?;
     SMOKE
         .set(Smoke {
@@ -338,7 +343,7 @@ async fn desktop_status(
 ) -> Result<SetupStatus, String> {
     authorized(&window)?;
     let layout = app.state::<Native>().layout.clone();
-    blocking(move || install::status_with_engine_recovery(&layout)).await
+    blocking(move || install::status_with_recovery(&layout)).await
 }
 #[tauri::command]
 fn desktop_agreement(window: WebviewWindow) -> Result<install::Agreement, String> {

@@ -51,6 +51,7 @@ export interface SetupStatus {
   background: { status: string };
   conflicts: { path: string; reason: string }[];
   issues: string[];
+  restored_paths?: string[];
 }
 export interface SetupOptions {
   acceptAgreement: boolean;
@@ -60,7 +61,7 @@ export interface SetupOptions {
   pathTargets: PathTargets | null;
 }
 export const desktop = {
-  status: () => withDeadline(nativeInvoke<SetupStatus>("desktop_status")),
+  status: () => withDeadline(nativeInvoke<SetupStatus>("desktop_status"), 45000),
   agreement: () => withDeadline(nativeInvoke<DesktopAgreement>("desktop_agreement")),
   setup: (options: SetupOptions) => withDeadline(nativeInvoke<SetupStatus>("desktop_setup", { ...options }), 60000),
   autostart: (enabled: boolean) => withDeadline(nativeInvoke<SetupStatus>("desktop_set_autostart", { enabled })),

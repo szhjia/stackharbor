@@ -49,22 +49,18 @@ try:
     until(lambda: call("GET", "/status"))
     result = call("POST", "/session", {"capabilities": {"alwaysMatch": {"tauri:options": {"application": str(h.app)}}}})
     session = result["sessionId"]
-    until(lambda: js("return document.body.innerText.includes('Workspaces')"))
+    until(lambda: js("return document.body.innerText.includes('Applications')"))
     inventory = until(lambda: h.inventory() if h.inventory()["sessions"] else None)
     sid = inventory["sessions"][0]["identity"]["session_id"]
     url = h.gateway()["url"]
-    call("POST", f"/session/{session}/url", {"url": url + "workspaces/" + sid})
-    until(lambda: js("return document.body.innerText.includes('Desktop API')"))
     def action(name):
-        # Accepted operations navigate to Operations. Re-enter the selected
-        # workspace explicitly before issuing each independent next action.
-        call("POST", f"/session/{session}/url", {"url": url + "workspaces/" + sid})
+        call("POST", f"/session/{session}/url", {"url": url + "?scope=" + sid})
         until(lambda: js("return document.body.innerText.includes('Desktop API')"))
-        click_element("css selector", 'button[aria-label="Actions for desktop/api"]')
         click(name)
         until(lambda: js("return !!document.querySelector('[role=dialog]')"))
         click_element("xpath", "//*[@role='dialog']//button[starts-with(normalize-space(.),'Confirm ')]")
         until(lambda: js("return !document.querySelector('[role=dialog]')"))
+        assert js("return location.pathname === '/' && new URL(location.href).searchParams.has('scope')")
     action("Start")
     until(lambda: h.assert_service(slave))
     previous = h.gateway()
@@ -75,14 +71,14 @@ try:
         return current if current["url"] != previous["url"] else None
     replacement = until(reopened)
     url = replacement["url"]
-    until(lambda: js("return location.href.startsWith(" + json.dumps(url) + ") && document.body.innerText.includes('Workspaces')"))
+    until(lambda: js("return location.href.startsWith(" + json.dumps(url) + ") && document.body.innerText.includes('Applications')"))
     until(lambda: h.assert_service(slave))
     action("Restart")
     until(lambda: h.assert_service(slave))
     action("Stop")
     until(lambda: not json.loads(h.command("status", "--root", str(slave["root"]), "--json").stdout)["processes"])
     call("POST", f"/session/{session}/url", {"url": url + "workspaces/" + sid})
-    until(lambda: js("return document.body.innerText.includes('Desktop API')"))
+    until(lambda: js("return document.body.innerText.includes('Close session')"))
     click("Close session")
     click_element("xpath", "//*[@role='dialog']//button[normalize-space(.)='Confirm close']")
     assert slave["process"].wait(timeout=12) == 0

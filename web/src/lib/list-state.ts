@@ -17,6 +17,7 @@ export function useListQuery() {
       const next = new URLSearchParams(previous);
       if (!value || (key === "sort" && value === "default") || (key === "kind" && value === "all")) next.delete(key);
       else next.set(key, value);
+      if (key === "q" || key === "sort" || key === "kind") next.delete("page");
       return next;
     }, {replace: true}),
   };

@@ -48,6 +48,7 @@ function StatusDetails({ status }: { status: SetupStatus }) {
       <dt>{t("Background engine")}</dt><dd>{desktopMessage(t, status.background.status)}</dd>
       <dt>{t("Login startup")}</dt><dd>{loginState}</dd>
     </dl>
+    {status.restored_paths?.length ? <Notice title={t("Restored desktop integrations")}><ul>{status.restored_paths.map(path => <li key={path}><code>{path}</code></li>)}</ul></Notice> : null}
     {needsApproval ? <Notice title={t("Approval required")}><p>{t("Allow StackHarbor in System Settings → General → Login Items & Extensions, then check the status again.")}</p></Notice> : null}
     {["disabled", "not_registered", "notRegistered"].includes(status.background.status) ? <Notice title={t("Background engine unavailable")}><p>{t("Enable StackHarbor in System Settings → General → Login Items & Extensions. Use Repair integrations if registration is missing.")}</p></Notice> : null}
     {status.conflicts.length ? <Notice title={t("Existing files require attention")} danger><ul>{status.conflicts.map((conflict) => <li key={conflict.path}><code>{conflict.path}</code>: {desktopMessage(t, conflict.reason)}</li>)}</ul><p>{t("Conflicting entries are preserved unless you explicitly choose backed-up migration below.")}</p></Notice> : null}
@@ -153,7 +154,12 @@ export function DesktopSettings() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [needsInspection, setNeedsInspection] = useState(false);
-  if (!context) return null;
+  if (!context) return <section className="desktop-maintenance" aria-label={t("Desktop integrations")}>
+    <h2>{t("Desktop integrations")}</h2>
+    <Panel className="desktop-section">
+      <p>{t("Open Settings in the StackHarbor macOS app to manage CLI and agent skill installation, shell PATH, background engine permissions, and login startup.")}</p>
+    </Panel>
+  </section>;
   const { status, update } = context;
   async function run(action: () => Promise<SetupStatus>, observation = false) {
     if (busy || (needsInspection && !observation)) return;

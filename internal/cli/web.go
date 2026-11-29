@@ -47,6 +47,7 @@ func runWeb(ctx context.Context, args []string, out, errOut io.Writer) int {
 		defer client.Close()
 		options.Namespace = namespace
 		options.WorkspaceHandler = client.WorkspaceProxy(namespace)
+		options.OnSubscribe = func() func() { return client.FollowWebObservations(ctx, namespace) }
 	}
 	if err := web.Run(ctx, options); err != nil {
 		fmt.Fprintln(errOut, err)

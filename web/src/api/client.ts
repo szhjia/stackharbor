@@ -87,6 +87,9 @@ export class ApiClient {
   workspaces() {
     return this.request<WorkspaceCatalogue>("workspaces");
   }
+  checkWorkspaceRecovery(root: string) {
+    return this.request<WorkspaceCatalogue>("workspaces/recovery/check", { root });
+  }
   addWorkspace(root: string, workspace?: string) {
     return this.request<WorkspaceEntry>("workspaces", { root, ...(workspace ? { workspace } : {}) });
   }

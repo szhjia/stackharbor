@@ -6,12 +6,39 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-29
+
+### Added
+
+- Open the console on an Applications list with workspace and state filters,
+  per-service controls, and a dedicated logs page. Return from logs to the same
+  filtered list and page.
+- Recheck workspaces after an unclean engine exit. A successful check after a
+  verified reboot enables reopening without replaying service starts. Workspaces
+  that need manual review show the reason and offer another check.
+
 ### Changed
 
+- Refresh the console shell, breadcrumbs and table layout. The shared tables
+  have sticky headers, their own scrolling region and pagination.
 - Start desktop agreement, required CLI/skill and PATH choices selected while
   keeping them editable until Install. Show the complete installation agreement
   through an inline dialog link in the system-preferred or selected language.
   Keep login startup unchanged and conflicting-file migration explicitly opt-in.
+
+### Fixed
+
+- Restore missing desktop integrations when their recorded contents can be
+  verified. Preserve modified files for explicit repair and validate the login
+  shell profile before applying PATH changes.
+- Handle stale macOS background service registration after an upgrade and
+  preserve Docker resource identity when another client changes the workspace.
+
+### Upgrade notes
+
+- Use the existing workspace controls to stop running workspaces before
+  upgrading the macOS app. Complete desktop setup to install the matching CLI
+  and skill, then reopen the workspaces you need.
 
 ## [0.9.3] - 2026-11-19
 
@@ -439,7 +466,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/szhjia/stackharbor/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/szhjia/stackharbor/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/szhjia/stackharbor/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/szhjia/stackharbor/compare/v0.9.0...v0.9.1

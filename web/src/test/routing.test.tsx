@@ -3,11 +3,11 @@ import { beforeEach, it, expect, vi } from "vitest";
 import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "../App";
-import { api } from "../api/client";
+import { api, ApiFailure } from "../api/client";
 import { initializePreferences } from "../lib/preferences";
-import type { Inventory, Session } from "../api/types";
+import type { Inventory, Node, Session } from "../api/types";
 
-const identity = { session_id: "exact", workspace_id: "workspace", protocol_version: 1, capabilities: [] };
+const identity = { session_id: "exact", workspace_id: "workspace", protocol_version: 1, capabilities: ["logs"] };
 const fixture: Session = {
   identity, root: "/owned/fixture", pid: 123, available: true, stale: false,
   started_at: new Date().toISOString(), last_seen: new Date().toISOString(),
@@ -18,6 +18,7 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   Element.prototype.hasPointerCapture = vi.fn(() => false);
   localStorage.clear();
+  sessionStorage.clear();
   history.replaceState(null, "", "/");
   vi.stubGlobal("EventSource", class { addEventListener() {} close() {} });
   vi.spyOn(api, "bootstrap").mockResolvedValue({ csrf: "c", expires_at: "2099" });
@@ -31,9 +32,10 @@ it("sidebar toggle preserves navigation and remembers the layout after remount",
   await userEvent.click(collapse);
   expect(screen.getByRole("button", {name: "Expand sidebar"})).toHaveAttribute("aria-expanded", "false");
   expect(document.querySelector(".console")).toHaveClass("sidebar-collapsed");
-  await userEvent.click(screen.getByRole("link", {name: "Runtime resources"}));
-  expect(await screen.findByRole("heading", {name: "Runtime resources"})).toBeVisible();
-  expect(screen.getByRole("link", {name: "Runtime resources"})).toHaveAttribute("title", "Runtime resources");
+  const workspaces = within(document.getElementById("app-sidebar")!).getByRole("link", {name: "Workspaces"});
+  await userEvent.click(workspaces);
+  expect(await screen.findByRole("heading", {name: "Workspaces"})).toBeVisible();
+  expect(workspaces).toHaveAttribute("title", "Workspaces");
   expect(screen.getByRole("button", {name: "Expand sidebar"})).toBeVisible();
   view.unmount();
   mount("/resources");
@@ -45,145 +47,195 @@ function mount(path: string) {
   history.replaceState(null, "", path);
   return render(<QueryClientProvider client={new QueryClient({defaultOptions: {queries: {retry: false}}})}><App /></QueryClientProvider>);
 }
-it("shows readiness and resource health failures on the workbench and clears them after recovery", async () => {
-  const node = {id: "app/api", name: "API", project_id: "app", kind: "service", state: "unready", reason: "Readiness probe returned 503", ownership: "session", allowed_actions: [], depends_on: [], resource_refs: [], metric: {known: false, partial: false, rss_bytes: null, cpu_percent: null, uptime_millis: null, sampled_at: null}, ports: [{port: 8080, status: "owned", reason: "", resource_refs: []}]};
-  const resource = {...node, id: "infra/db", name: "Database", kind: "resource", state: "unavailable", reason: "Container healthcheck failed", ports: []};
-  const data: Inventory = {sessions: [{...fixture, snapshot: {...fixture.snapshot!, observed_at: new Date().toISOString(), nodes: [node, resource]}}], resources: [], totals: {processes: total, containers: total}, partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"};
-  vi.mocked(api.inventory).mockResolvedValue(data);
-  mount("/");
-  const attention = await screen.findByRole("region", {name: "Needs your attention"});
-  expect(within(attention).getByText(node.reason)).toBeVisible();
-  expect(within(attention).getByText(resource.reason)).toBeVisible();
-  expect(within(attention).getByText("2", {selector: '[data-slot="badge"]'})).toBeVisible();
-  expect(within(attention).queryByText("No connection issues or current node failures.")).not.toBeInTheDocument();
-  vi.mocked(api.inventory).mockResolvedValue({...data, sessions: [{...data.sessions[0], snapshot: {...data.sessions[0].snapshot!, nodes: [{...node, state: "running", reason: ""}, {...resource, state: "available", reason: ""}]}}]});
-  await userEvent.click(screen.getByRole("button", {name: "Refresh"}));
-  await waitFor(() => expect(screen.queryByRole("region", {name: "Needs your attention"})).not.toBeInTheDocument());
-  expect(screen.queryByText(node.reason)).not.toBeInTheDocument();
+const appNode: Node = {
+  id: "app/api", name: "API", project_id: "app", kind: "service", state: "running", reason: "",
+  ownership: "session", allowed_actions: ["start", "stop", "restart"], depends_on: [], resource_refs: ["process:1", "process:2"],
+  metric: {known: false, partial: false, rss_bytes: null, cpu_percent: null, uptime_millis: null, sampled_at: null}, ports: [],
+};
+const boundPort = (port: number, status = "owned") => ({port, status, reason: "", resource_refs: []});
+const withNodes = (nodes: Node[], base = fixture): Session => ({
+  ...base, snapshot: {...base.snapshot!, identity: base.identity, observed_at: new Date().toISOString(), nodes},
 });
-it("workbench links current failed nodes directly to filtered services and provides a terminal command when empty", async () => {
-  const node = {id: "app/api", name: "API", project_id: "app", kind: "service", state: "failed", reason: "Port occupied", ownership: "session", allowed_actions: [], depends_on: [], resource_refs: [], metric: {known: false, partial: false, rss_bytes: null, cpu_percent: null, uptime_millis: null, sampled_at: null}, ports: []};
-  vi.mocked(api.inventory).mockResolvedValue({sessions: [{...fixture, snapshot: {...fixture.snapshot!, observed_at: new Date().toISOString(), nodes: [node]}}], resources: [], totals: {processes: total, containers: total}, partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"});
-  const view = mount("/");
-  const attention = await screen.findByRole("region", {name: "Needs your attention"});
-  expect(within(attention).getByText("Port occupied")).toBeVisible();
-  expect(within(attention).getByRole("link", {name: /API/})).toHaveAttribute("href", "/workspaces/exact?q=app%2Fapi");
-  view.unmount();
-  vi.mocked(api.inventory).mockResolvedValue({sessions: [], resources: [], totals: {processes: total, containers: total}, partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"});
-  mount("/");
-  expect(await screen.findByText("stackharbor --root /path/to/workspace")).toBeVisible();
-  expect(screen.getByRole("button", {name: "Copy command"})).toBeVisible();
-});
-it("overview summarizes unique workspaces, session health and shared resources without duplicating lists", async () => {
-  const metric = {known: false, partial: true, sampled_at: null, rss_bytes: null, cpu_percent: null, uptime_millis: null};
-  const ref = {session_id: "exact", workspace_id: "workspace", node_ids: ["api"], nodes: []};
-  vi.mocked(api.inventory).mockResolvedValue({
-    sessions: [fixture, {...fixture, identity: {...identity, session_id: "stale"}, stale: true}, {...fixture, identity: {...identity, session_id: "offline", workspace_id: "other"}, available: false}],
-    resources: [
-      {id: "process:1", kind: "process", identity_known: true, metric, references: [ref, ref, {...ref, node_ids: ["web"]}]},
-      {id: "container:1", kind: "container", identity_known: false, metric, references: [ref, ref]},
-    ],
-    totals: {processes: total, containers: total}, partial: true, collected_at: new Date().toISOString(), event_cursor: "event:1",
+async function applications() {
+  return screen.findByRole("table", {name: "Applications"});
+}
+function observe(sessions: Session[]) {
+  vi.mocked(api.inventory).mockResolvedValue({sessions, resources: [], totals: {processes: total, containers: total},
+    partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"});
+}
+it("finds an application by actual port and keeps same names in different sessions independent", async () => {
+  const left = withNodes([{...appNode, readiness_checked: true, ports: [boundPort(8080)]}]);
+  const right = withNodes([{...appNode, state: "stopped", ports: [boundPort(8081, "free")]}], {
+    ...fixture, root: "/other/fixture", identity: {...identity, session_id: "other"},
   });
+  observe([left, right]);
   mount("/");
-  expect(await screen.findByRole("heading", {name: "Workbench", level: 1})).toBeVisible();
-  const health = await screen.findByRole("region", {name: "Session health"});
-  expect([...health.querySelectorAll("dd")].map(e => e.textContent)).toEqual(["1", "1", "1"]);
-  const attention = screen.getByRole("region", {name: "Needs your attention"});
-  expect(within(attention).getAllByRole("link").map(e => e.getAttribute("href"))).toEqual(["/workspaces/stale", "/workspaces/offline", "/workspaces"]);
-  expect(screen.getByText("No memory samples yet")).toBeVisible();
-  expect(screen.queryByText("Shared resources")).not.toBeInTheDocument();
-  expect(screen.queryByText("Unknown identity")).not.toBeInTheDocument();
-  expect(screen.getAllByRole("link", {name: "Operations"})).toHaveLength(1);
-  expect(screen.getByText("Partial observation")).toBeInTheDocument();
-  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
-});
-it("workbench presents concise memory ranking identities and a compact healthy summary", async () => {
-  const apiNode = {id: "app/api", name: "API", project_id: "app", kind: "service", state: "running", reason: "", ownership: "session", allowed_actions: [], depends_on: [], resource_refs: [], metric: {known: false, partial: false, rss_bytes: null, cpu_percent: null, uptime_millis: null, sampled_at: null}, ports: []};
-  const web = {...apiNode, id: "app/web", name: "Web"};
-  const item = {id: "process:777:very-long-internal-identity", kind: "process", identity_known: true, pid: 777,
-    metric: {known: true, partial: false, sampled_at: null, rss_bytes: 100 * 1048576, cpu_percent: 1, uptime_millis: null},
-    references: [{session_id: "exact", workspace_id: "workspace", node_ids: ["app/api", "app/web"], nodes: []}]};
-  const unknown = {...item, id: "unknown:0:process:1", identity_known: false, pid: undefined, references: [], metric: {...item.metric, rss_bytes: 50 * 1048576}};
-  vi.mocked(api.inventory).mockResolvedValue({sessions: [{...fixture, snapshot: {...fixture.snapshot!, nodes: [apiNode, web]}}], resources: [item, unknown], totals: {processes: total, containers: total}, partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"});
-  mount("/");
-  const ranking = await screen.findByRole("region", {name: "Memory hotspots"});
-  const link = within(ranking).getByRole("link", {name: "API"});
-  expect(link).toHaveAttribute("href", `/resources?q=${encodeURIComponent(item.id)}`);
-  const row = link.closest("li")!;
-  expect(row).toHaveTextContent("+1");
-  expect(row).toHaveTextContent("1 more associated nodes");
-  expect(row).toHaveTextContent("fixture");
-  expect(row).toHaveTextContent("Process");
-  expect(row).toHaveTextContent("PID 777");
-  expect(row).toHaveTextContent("100.0 MiB");
-  expect(row).not.toHaveTextContent(item.id);
-  const unknownLink = within(ranking).getByRole("link", {name: "Unassigned resource"});
-  expect(unknownLink).not.toHaveAttribute("title");
-  expect(unknownLink.closest("li")).toHaveTextContent("Unknown identity");
-  expect(unknownLink.closest("li")).not.toHaveTextContent(unknown.id);
-  expect(ranking).toHaveClass("workbench-memory-card");
-  expect(within(ranking).getByRole("region", {name: "Memory ranking list"})).toHaveAttribute("tabindex", "0");
-  expect(screen.queryByRole("region", {name: "Needs your attention"})).not.toBeInTheDocument();
-});
-it.each([false, true])("workbench excludes healthy observe listeners while preserving real conflicts (conflict: %s)", async withConflict => {
-  const observer = {id: "app/db", name: "Observed database", project_id: "app", kind: "service", state: "running", reason: "External service · read-only dependency", ownership: "external", allowed_actions: [], depends_on: [], resource_refs: [], metric: {known: false, partial: false, rss_bytes: null, cpu_percent: null, uptime_millis: null, sampled_at: null}, ports: [{port: 5432, status: "external", reason: "", resource_refs: []}]};
-  const conflict = {...observer, id: "app/api", name: "API conflict", ownership: "session", reason: "", ports: [{port: 5173, status: "external", reason: "Occupied", resource_refs: []}]};
-  vi.mocked(api.inventory).mockResolvedValue({sessions: [{...fixture, snapshot: {...fixture.snapshot!, observed_at: new Date().toISOString(), nodes: withConflict ? [observer, conflict] : [observer]}}], resources: [], totals: {processes: total, containers: total}, partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"});
-  mount("/");
-  if (withConflict) {
-    const attention = await screen.findByRole("region", {name: "Needs your attention"});
-    expect(within(attention).queryByText("Observed database")).not.toBeInTheDocument();
-    expect(within(attention).getByText("1", {selector: '[data-slot="badge"]'})).toBeVisible();
-    expect(within(attention).getByText(":5173 · Occupied")).toBeVisible();
-    expect(within(attention).getByRole("link", {name: /API conflict/})).toHaveAttribute("href", "/workspaces/exact?q=app%2Fapi");
-  } else {
-    expect(await screen.findByRole("heading", {name: "Memory hotspots"})).toBeVisible();
-    expect(screen.queryByText("Observed database")).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", {name: "Needs your attention"})).not.toBeInTheDocument();
+  const table = await applications();
+  expect(within(table).getAllByRole("link", {name: "API"})).toHaveLength(2);
+  expect(within(table).getByText("Ready")).toBeVisible();
+  expect(within(table).getByText("Listening")).toBeVisible();
+  expect(within(table).getByText("Configured, free")).toBeVisible();
+  fireEvent.change(screen.getByRole("searchbox", {name: "Search applications"}), {target: {value: "8081"}});
+  const row = within(table).getByRole("link", {name: "API"}).closest("tr")!;
+  expect(within(row).getByText(right.root)).toBeVisible();
+  expect(within(row).getByRole("button", {name: "Start"})).toBeEnabled();
+  expect(within(row).queryByRole("button", {name: "Restart"})).not.toBeInTheDocument();
+  expect(new URLSearchParams(location.search).get("q")).toBe("8081");
+  for (const value of ["all", "default"]) {
+    fireEvent.change(screen.getByRole("searchbox"), {target: {value}});
+    expect(new URLSearchParams(location.search).get("q")).toBe(value);
   }
 });
-it("direct menu URLs render their page and expose native navigation links", async () => {
-  mount("/resources");
-  expect(await screen.findByRole("heading", {name: "Runtime resources"})).toBeVisible();
-  expect(screen.getByRole("link", {name: "Runtime resources"})).toHaveAttribute("aria-current", "page");
-  fireEvent.click(screen.getByRole("link", {name: "Workspaces"}));
-  expect(location.pathname).toBe("/workspaces");
-  expect(await screen.findByRole("heading", {name: "Workspaces"})).toBeVisible();
-  expect(await screen.findByRole("link", {name: "/owned/fixture"})).toHaveAttribute("href", "/workspaces/exact");
-  expect((await screen.findAllByRole("columnheader")).map((column) => column.textContent)).toEqual(["Workspace", "Terminal", "PID", "Session", "Status", "Nodes", "Tasks", "Ready", "Issues", "Last seen"]);
-  expect(api.bootstrap).toHaveBeenCalledTimes(1);
-  expect(screen.getAllByRole("button", {name: "Refresh"})).toHaveLength(1);
-});
-it("workspace tabs and log target survive remount from a deep URL", async () => {
-  const view = mount("/workspaces/exact/logs?target=app%2Fapi");
-  expect(await screen.findByRole("heading", {name: "Logs", level: 1})).toBeVisible();
-  expect(await screen.findByRole("link", {name: "fixture"})).toHaveAttribute("href", "/workspaces/exact");
-  expect(await screen.findByRole("tab", {name: "Logs"})).toHaveAttribute("aria-selected", "true");
-  expect(await screen.findByRole("combobox", {name: "Log target"})).toHaveTextContent("app/api");
-  await userEvent.click(screen.getByRole("tab", {name: "Tasks"}));
-  expect(location.pathname).toBe("/workspaces/exact/tasks");
-  expect(location.search).toBe("");
-  view.unmount();
-  mount(location.pathname);
-  expect(await screen.findByRole("tab", {name: "Tasks"})).toHaveAttribute("aria-selected", "true");
-});
-it("browser back and forward restore the matching menu", async () => {
+it("shows only an inline waiting state for a stale session and keeps conflicts distinct from observe-only", async () => {
+  const current = withNodes([
+    {...appNode, state: "stopped", ports: [boundPort(8080, "external")]},
+    {...appNode, id: "app/observed", name: "Observed", ownership: "external", allowed_actions: [], ports: [boundPort(5432, "external")]},
+  ]);
+  const stale = withNodes([{...appNode, name: "Previously active", ports: [boundPort(8082)]}], {
+    ...fixture, root: "/stale/fixture", identity: {...identity, session_id: "stale"}, stale: true,
+  });
+  observe([current, stale]);
   mount("/");
-  fireEvent.click(await screen.findByRole("link", {name: "Workspaces"}));
-  fireEvent.click(screen.getByRole("link", {name: "Runtime resources"}));
-  history.back();
-  await waitFor(() => expect(screen.getByRole("heading", {name: "Workspaces"})).toBeVisible());
-  history.forward();
-  await waitFor(() => expect(screen.getByRole("heading", {name: "Runtime resources"})).toBeVisible());
+  const table = await applications();
+  expect(within(table).getByText("Observe only")).toBeVisible();
+  expect(within(table).getByText("External listener")).toBeVisible();
+  const unknown = within(table).getByRole("link", {name: "Previously active"}).closest("tr")!;
+  expect(within(unknown).getByText("Waiting for a fresh observation")).toBeVisible();
+  expect(within(unknown).getByText("Last observed", {exact: true})).toBeVisible();
+  expect(within(unknown).getByText("Control unavailable")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", {name: "Needs attention"}));
+  expect(within(table).getByText("Externally occupied")).toBeVisible();
+  expect(within(table).queryByRole("link", {name: "Observed"})).not.toBeInTheDocument();
 });
-it("unknown routes and ended sessions never silently render another page", async () => {
+it("redirects legacy service logs to a standalone page and returns to the focused row by breadcrumb", async () => {
+  observe([withNodes([appNode])]);
+  mount("/workspaces/exact/logs?target=app%2Fapi");
+  const page = await screen.findByRole("region", {name: "Logs for API"});
+  expect(new URLSearchParams(location.search).get("scope")).toBe("exact");
+  expect(location.pathname).toBe("/applications/exact/app%2Fapi/logs");
+  expect(page).toHaveFocus();
+  expect(within(page).queryByRole("heading", {level: 1})).not.toBeInTheDocument();
+  expect(screen.queryByRole("table", {name: "Applications"})).not.toBeInTheDocument();
+  await waitFor(() => expect(api.logs).toHaveBeenLastCalledWith("exact", "app/api", ""));
+  const breadcrumb = within(screen.getByRole("navigation", {name: "Breadcrumb"}));
+  expect(breadcrumb.getByRole("link", {name: "API · Logs"})).toHaveAttribute("aria-current", "page");
+  await userEvent.click(breadcrumb.getByRole("link", {name: "Applications"}));
+  expect(await screen.findByRole("link", {name: "Logs for API"})).toHaveFocus();
+  expect(new URLSearchParams(location.search).get("scope")).toBe("exact");
+  expect(new URLSearchParams(location.search).has("target")).toBe(false);
+});
+it("reports unavailable application logs separately from an empty log stream", async () => {
+  observe([withNodes([appNode])]);
+  vi.mocked(api.logs).mockRejectedValue(new ApiFailure(503, "unavailable", "The log session is unreachable."));
+  mount("/?session=exact&target=app%2Fapi&panel=logs");
+  expect(await screen.findByRole("region", {name: "Logs for API"})).toBeVisible();
+  expect(location.pathname).toBe("/applications/exact/app%2Fapi/logs");
+  expect(await screen.findByText("Logs unavailable")).toBeVisible();
+  expect(screen.queryByText("No output yet")).not.toBeInTheDocument();
+});
+it("does not fall back to another application when a standalone log target is unknown", async () => {
+  observe([withNodes([appNode])]);
+  mount("/applications/exact/app%2Fmissing/logs");
+  expect(await screen.findByText("Application unavailable")).toBeVisible();
+  expect(api.logs).not.toHaveBeenCalled();
+});
+it("explains empty application filters beside the existing filter buttons", async () => {
+  observe([withNodes([{...appNode, state: "stopped"}])]);
+  mount("/");
+  await applications();
+  await userEvent.click(screen.getByRole("button", {name: "Needs attention"}));
+  expect(screen.getByRole("heading", {name: "No applications need attention"})).toBeVisible();
+  expect(screen.queryByRole("button", {name: "Clear filters"})).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", {name: "Started applications"}));
+  expect(screen.getByRole("heading", {name: "No started applications"})).toBeVisible();
+  await userEvent.click(screen.getByRole("button", {name: "All applications"}));
+  expect(await applications()).toBeVisible();
+});
+it("preserves the selected application and exposes unknown outcomes without resubmission", async () => {
+  observe([withNodes([appNode])]);
+  const plan = vi.spyOn(api, "plan").mockResolvedValue({
+    id: "review", session_id: "exact", action: "restart", targets: [appNode.id], affected: [appNode.id],
+    expires_at: "2099-01-01T00:00:00Z", fingerprint: "review", warnings: [],
+  });
+  const submit = vi.spyOn(api, "submit").mockRejectedValue(new ApiFailure(0, "outcome_unknown", "Request outcome unknown"));
+  mount("/?q=API&session=exact&target=app%2Fapi&panel=details");
+  await userEvent.click(await screen.findByRole("button", {name: "Restart"}));
+  expect(plan).toHaveBeenCalledExactlyOnceWith("exact", "restart", [appNode.id], undefined);
+  await userEvent.click(await screen.findByRole("button", {name: "Confirm restart"}));
+  expect(await within(screen.getByRole("dialog")).findByText(/Request outcome unknown/)).toBeVisible();
+  expect(screen.getByRole("button", {name: "Confirm restart"})).toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  expect(screen.getByText(/Operation outcome unknown/)).toBeVisible();
+  expect(screen.getByRole("complementary", {name: "API"})).toBeVisible();
+  expect(new URLSearchParams(location.search).get("q")).toBe("API");
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+it("requests review of the selected application's occupied port", async () => {
+  const conflict = {...appNode, allowed_actions: ["start", "release"], state: "stopped", ports: [boundPort(5102, "external")]};
+  observe([withNodes([conflict])]);
+  const plan = vi.spyOn(api, "plan").mockResolvedValue({
+    id: "release", session_id: "exact", action: "release", targets: [appNode.id], affected: [appNode.id],
+    expires_at: "2099-01-01T00:00:00Z", fingerprint: "release", warnings: [],
+  });
+  mount("/");
+  await userEvent.click(await screen.findByRole("link", {name: "API"}));
+  const detail = screen.getByRole("complementary", {name: "API"});
+  await userEvent.click(within(detail).getByRole("button", {name: "Review port 5102"}));
+  expect(plan).toHaveBeenCalledExactlyOnceWith("exact", "release", [appNode.id], 5102);
+  expect(await screen.findByRole("dialog")).toBeVisible();
+});
+it("keeps filtered bulk selections within the exact session", async () => {
+  const secondNode = {...appNode, id: "app/web", name: "Web", ports: [boundPort(5102)]};
+  observe([withNodes([appNode, secondNode]), withNodes([appNode], {
+    ...fixture, root: "/other", identity: {...identity, session_id: "other"},
+  })]);
+  const plan = vi.spyOn(api, "plan").mockResolvedValue({
+    id: "batch", session_id: "exact", action: "restart", targets: [appNode.id], affected: [appNode.id],
+    expires_at: "2099-01-01T00:00:00Z", fingerprint: "batch", warnings: [],
+  });
+  mount("/?scope=exact&bulk=1");
+  expect(within(await applications()).getAllByRole("checkbox")).toHaveLength(2);
+  await userEvent.click(screen.getByRole("checkbox", {name: "Select app/api"}));
+  await userEvent.click(screen.getByRole("checkbox", {name: "Select app/web"}));
+  fireEvent.change(screen.getByRole("searchbox"), {target: {value: "5102"}});
+  expect(screen.getByText("1 selected outside this filter")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", {name: "restart selected"}));
+  expect(plan).toHaveBeenCalledExactlyOnceWith("exact", "restart", [appNode.id, secondNode.id], undefined);
+});
+it("keeps diagnostics deep links addressable from session management and out of primary navigation", async () => {
+  mount("/workspaces/exact/resources?q=123&kind=process");
+  expect(await screen.findByRole("heading", {name: "Runtime diagnostics"})).toBeVisible();
+  expect(location.pathname).toBe("/resources");
+  expect(new URLSearchParams(location.search).get("session")).toBe("exact");
+  expect(new URLSearchParams(location.search).get("q")).toBe("123");
+  expect(within(document.getElementById("app-sidebar")!).queryByRole("link", {name: "Runtime diagnostics"})).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("link", {name: "/owned/fixture"}));
+  expect(await screen.findByRole("button", {name: "Close session"})).toBeVisible();
+  expect(screen.getByRole("link", {name: "Runtime diagnostics"})).toHaveAttribute("href", "/resources?session=exact");
+});
+it("restores a legacy service search with its exact session and supports back and forward", async () => {
+  observe([withNodes([appNode])]);
+  mount("/workspaces/exact?q=app%2Fapi");
+  await applications();
+  expect(new URLSearchParams(location.search).get("scope")).toBe("exact");
+  expect(screen.getByRole("searchbox")).toHaveValue("app/api");
+  await userEvent.click(screen.getByRole("link", {name: "Logs for API"}));
+  expect(await screen.findByRole("region", {name: "Logs for API"})).toBeVisible();
+  expect(location.pathname).toBe("/applications/exact/app%2Fapi/logs");
+  history.back();
+  expect(await applications()).toBeVisible();
+  expect(screen.getByRole("searchbox")).toHaveValue("app/api");
+  history.forward();
+  expect(await screen.findByRole("region", {name: "Logs for API"})).toBeVisible();
+});
+it("unknown routes and ended sessions never silently render another session", async () => {
   const view = mount("/not-a-page");
   expect(await screen.findByRole("heading", {name: "Page not found"})).toBeVisible();
   view.unmount();
   mount("/workspaces/ended/logs");
   expect(await screen.findByText("This session ended or disappeared")).toBeVisible();
-  expect(screen.getByRole("link", {name: "All workspaces"})).toHaveAttribute("href", "/workspaces");
+  expect(screen.getAllByRole("link", {name: "Workspaces"}).every(link => link.getAttribute("href") === "/workspaces")).toBe(true);
 });
 
 async function choosePreference(name: string, value: string) {
@@ -204,6 +256,8 @@ it("settings lives in the sidebar footer, works collapsed and persists preferenc
   await userEvent.click(settings);
   expect(location.pathname).toBe("/settings");
   await waitFor(() => expect(settings).toHaveAttribute("aria-current", "page"));
+  const settingsContent = await screen.findByRole("region", {name: "Settings"});
+  expect(within(settingsContent).queryByRole("heading", {name: "General"})).not.toBeInTheDocument();
   await choosePreference("Interface language", "zh-CN");
   expect(screen.getByRole("heading", {name: "设置", level: 1})).toBeVisible();
   expect(screen.getByRole("link", {name: "工作区"})).toBeVisible();
@@ -235,9 +289,11 @@ it("Chinese selection updates destination tables while workspace identities stay
   mount("/settings");
   await choosePreference("Interface language", "zh-CN");
   await userEvent.click(screen.getByRole("link", {name: "工作区"}));
-  expect(await screen.findByRole("columnheader", {name: "最近观测"})).toBeVisible();
+  expect(await screen.findByRole("columnheader", {name: "状态"})).toBeVisible();
   expect(screen.getByRole("link", {name: "/owned/fixture"})).toHaveAttribute("href", "/workspaces/exact");
   expect(screen.getByRole("textbox", {name: "筛选工作区"})).toHaveAttribute("placeholder", "查找工作区…");
+  await userEvent.hover(screen.getByRole("button", {name: "会话详情: exact"}));
+  expect(await screen.findByText("最近观测")).toBeVisible();
 });
 it("settings can be opened directly before the inventory is available", async () => {
   vi.mocked(api.inventory).mockImplementation(() => new Promise(() => {}));

@@ -126,3 +126,11 @@ it("restores a native route and filters by namespace without accepting external 
   rememberDesktopRoute("/settings");
   expect(localStorage.getItem("stackharbor.desktop.route:a")).toContain("target=api%2Fweb");
 });
+
+it("restores an application, scope and search in a native window", () => {
+  const path = "/applications/session/api%2Fweb/logs?scope=session&q=5102";
+  window.__STACKHARBOR_DESKTOP__ = { namespace: "application-window" };
+  rememberDesktopRoute(path);
+  restoreDesktopRoute();
+  expect(location.pathname + location.search).toBe(path);
+});

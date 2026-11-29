@@ -24,11 +24,87 @@ it("lists configured offline workspaces and refuses blind open for uncertain rec
   expect(screen.queryByRole("button", { name: "Choose folder…" })).not.toBeInTheDocument();
 });
 
+it("shows common catalogue information once and keeps custom configuration on its card", async () => {
+  const detected = { ...offline, root: "/projects/detected", workspace: undefined };
+  vi.mocked(api.workspaces).mockResolvedValue({ workspaces: [detected, offline] });
+  mount();
+
+  const detectedCard = (await screen.findByText(detected.root)).closest("article")!;
+  const customCard = screen.getByText(offline.root).closest("article")!;
+  expect(within(detectedCard).getByRole("heading", { name: "detected" })).toBeVisible();
+  expect(within(detectedCard).queryByText("Auto-detected")).not.toBeInTheDocument();
+  expect(within(customCard).getByText(offline.workspace!)).toBeVisible();
+  expect(screen.getAllByText(offline.namespace)).toHaveLength(1);
+  const summary = screen.getByLabelText("Catalogue information");
+  expect(summary.nextElementSibling).toBe(screen.getByRole("region", { name: "Configured workspaces" }));
+  expect(within(summary).getByText(offline.namespace)).toBeVisible();
+  expect(within(summary).getByText("Auto-detected")).toBeVisible();
+  expect(summary.closest("details")).toBeNull();
+});
+
+it("keeps distinct namespaces on their respective workspace cards", async () => {
+  const shared = { ...offline, root: "/team/api", namespace: "team" };
+  vi.mocked(api.workspaces).mockResolvedValue({ workspaces: [offline, shared] });
+  mount();
+
+  const personalCard = (await screen.findByText(offline.root)).closest("article")!;
+  const teamCard = screen.getByText(shared.root).closest("article")!;
+  expect(within(personalCard).getByText(offline.namespace)).toBeVisible();
+  expect(within(teamCard).getByText(shared.namespace)).toBeVisible();
+  expect(screen.queryByLabelText("Catalogue information")).not.toBeInTheDocument();
+});
+
+it("bounds the catalogue, keeps recovery visible first, and searches across every page", async () => {
+  const entries = Array.from({ length: 11 }, (_, index) => ({ ...offline, root: `/projects/item-${index + 1}` }));
+  vi.mocked(api.workspaces).mockResolvedValue({ workspaces: [...entries, { ...offline, root: "/projects/recovery", state: "recovery_required" }] });
+  mount();
+
+  expect(await screen.findByText("1–8 of 12 workspaces")).toBeVisible();
+  expect(screen.getAllByRole("article")).toHaveLength(8);
+  expect(screen.getAllByRole("article")[0]).toHaveTextContent("/projects/recovery");
+  await userEvent.click(screen.getByRole("button", { name: "Next page" }));
+  expect(await screen.findByText("9–12 of 12 workspaces")).toBeVisible();
+  expect(screen.getAllByRole("article")).toHaveLength(4);
+
+  const search = screen.getByRole("searchbox", { name: "Search configured workspaces" });
+  await userEvent.type(search, "/projects/item-2");
+  expect(await screen.findByText("1 workspace")).toBeVisible();
+  expect(screen.getAllByRole("article")).toHaveLength(1);
+  expect(screen.getByText("/projects/item-2")).toBeVisible();
+  await userEvent.clear(search);
+  await userEvent.type(search, "no such workspace");
+  expect(await screen.findByText("No configured workspaces match this search.")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(await screen.findByText("1–8 of 12 workspaces")).toBeVisible();
+});
+
+it("shows recovery evidence and enables open only after a successful recheck", async () => {
+  const blocked: WorkspaceEntry = { ...offline, state: "recovery_required", recovery: { state: "blocked", findings: [{ code: "workspace_process_present", pid: 42 }, { code: "port_in_use", port: 43123 }] } };
+  vi.mocked(api.workspaces).mockResolvedValueOnce({ workspaces: [blocked] }).mockResolvedValue({ workspaces: [{ ...offline, recovery: { state: "recovered" } }] });
+  const check = vi.spyOn(api, "checkWorkspaceRecovery").mockResolvedValue({ workspaces: [{ ...blocked, recovery: { state: "checking" } }] });
+  const open = vi.spyOn(api, "openWorkspace");
+  const submit = vi.spyOn(api, "submit");
+  mount();
+  expect(await screen.findByText(/PID 42 is using this workspace/)).toBeVisible();
+  expect(screen.getByText("Configured port 43123 is in use.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Open workspace" })).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "Check recovery again" }));
+  expect(check).toHaveBeenCalledExactlyOnceWith(offline.root);
+  expect(await screen.findByText("Checking for remaining workspace processes…")).toBeVisible();
+  expect(await screen.findByText("Recovery check passed. You can open this workspace.", {}, { timeout: 3000 })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Open workspace" })).toBeEnabled();
+  expect(open).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
+});
+
 it("adds configuration only, without creating a session or starting services", async () => {
   const add = vi.spyOn(api, "addWorkspace").mockResolvedValue(offline);
   const open = vi.spyOn(api, "openWorkspace");
   const plan = vi.spyOn(api, "plan");
   mount();
+  expect(screen.queryByRole("textbox", { name: "Workspace folder" })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Add workspace…" }));
+  expect(screen.getByRole("textbox", { name: "Workspace folder" })).toHaveFocus();
   await userEvent.type(screen.getByRole("textbox", { name: "Workspace folder" }), offline.root);
   await userEvent.type(screen.getByRole("textbox", { name: "Configuration file (optional)" }), "custom.yaml");
   await userEvent.click(screen.getByRole("button", { name: "Add workspace" }));
@@ -66,6 +142,7 @@ it("uses the native folder picker only inside the new desktop bundle", async () 
   window.__STACKHARBOR_DESKTOP__ = { namespace: "personal" };
   const pick = vi.spyOn(desktop, "pickWorkspace").mockResolvedValue("/picked/workspace");
   mount();
+  await userEvent.click(screen.getByRole("button", { name: "Add workspace…" }));
   await userEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
   await waitFor(() => expect(screen.getByRole("textbox", { name: "Workspace folder" })).toHaveValue("/picked/workspace"));
   expect(pick).toHaveBeenCalledTimes(1);

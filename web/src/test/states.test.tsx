@@ -91,7 +91,8 @@ it("healthy empty inventory has clear foreground guidance", async () => {
   });
   vi.spyOn(api, "inventory").mockResolvedValue(inventory());
   app();
-  expect(await screen.findByText("No foreground sessions")).toBeVisible();
+  expect(await screen.findByText("No applications in view")).toBeVisible();
+  expect(screen.getByRole("button", {name: "Copy command"})).toBeVisible();
 });
 it("collection failure with zero rows stays failed partial state", async () => {
   vi.spyOn(api, "bootstrap").mockResolvedValue({

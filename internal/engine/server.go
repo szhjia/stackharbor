@@ -43,26 +43,30 @@ type hosted struct {
 	workspace   string
 }
 type Server struct {
-	mu            sync.Mutex
-	observationMu sync.RWMutex
-	ctx           context.Context
-	cancel        context.CancelFunc
-	endpoint      Endpoint
-	state         *stateStore
-	hosts         map[string]*hosted
-	gateways      map[string]*web.Gateway
-	owners        process.Reader
-	metrics       process.Reader
-	ports         observe.PortProbe
-	dockerCache   *docker.ObservationCache
-	budget        *logs.Budget
-	lastUse       time.Time
-	clients       atomic.Int64
-	writes        atomic.Int64
-	foreground    atomic.Int64
-	observeWake   chan struct{}
-	closing       bool
-	opening       map[string]chan struct{}
+	mu             sync.Mutex
+	observationMu  sync.RWMutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	endpoint       Endpoint
+	state          *stateStore
+	hosts          map[string]*hosted
+	gateways       map[string]*web.Gateway
+	owners         process.Reader
+	metrics        process.Reader
+	ports          observe.PortProbe
+	dockerCache    *docker.ObservationCache
+	budget         *logs.Budget
+	lastUse        time.Time
+	clients        atomic.Int64
+	writes         atomic.Int64
+	foreground     atomic.Int64
+	observeWake    chan struct{}
+	closing        bool
+	opening        map[string]chan struct{}
+	bootID         string
+	recoveryChecks map[string]RecoveryCheck
+	recoveryWorker bool
+	recoveryWG     sync.WaitGroup
 }
 
 func Serve(ctx context.Context, o Options) error {
@@ -130,6 +134,7 @@ func Serve(ctx context.Context, o Options) error {
 	s.metrics = process.NewSharedReader(base, s.cadence)
 	s.ports = observe.NewSharedPortProbe(observe.NewPortProbe(), s.cadence)
 	s.dockerCache = docker.NewObservationCache(s.cadence)
+	s.bootID = process.BootID()
 	birth, err := process.CreatedMillis(ctx, int32(os.Getpid()))
 	if err != nil {
 		return err
@@ -168,6 +173,7 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	httpServer := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024}
 	done := make(chan error, 1)
+	s.queueStartupRecovery()
 	go func() { done <- httpServer.Serve(listener) }()
 	go s.observeLoop()
 	idle := time.NewTicker(min(time.Second, o.IdleTimeout))
@@ -198,6 +204,8 @@ loop:
 		hosts = append(hosts, h.host)
 	}
 	s.mu.Unlock()
+	cancel()
+	s.recoveryWG.Wait()
 	cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 	defer stop()
 	var failures []error
@@ -410,6 +418,7 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 		entry = &workspaceState{Record: WorkspaceRecord{Root: r.Root, Namespace: r.Namespace, Workspace: r.Workspace, State: "offline", UpdatedAt: time.Now().UTC()}, Attempts: map[string]attempt{}}
 		s.state.entries[key] = entry
 	}
+	entry.RecoveryScope = captureRecoveryScope(w, s.bootID)
 	err = s.state.saveLocked()
 	s.state.mu.Unlock()
 	if err != nil {
@@ -423,6 +432,7 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 	s.budget.Register(host.Controller().Logs())
 	s.mu.Lock()
 	s.hosts[key] = &hosted{host: host, environment: append([]string{}, env...), workspace: r.Workspace}
+	delete(s.recoveryChecks, key)
 	s.mu.Unlock()
 	s.wakeObservation()
 	go func() {
@@ -461,6 +471,9 @@ func (s *Server) catalogue(namespace string) []WorkspaceRecord {
 			if !e.RecoveryRequired {
 				r.State = "running"
 			}
+		}
+		if inspection, ok := s.recoveryChecks[key]; ok && (e.RecoveryRequired || r.State == "offline" && inspection.State == "recovered") {
+			r.Recovery = &inspection
 		}
 		out = append(out, r)
 	}

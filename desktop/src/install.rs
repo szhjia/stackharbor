@@ -74,6 +74,8 @@ pub struct SetupStatus {
     background: BackgroundState,
     conflicts: Vec<Conflict>,
     issues: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    restored_paths: Vec<PathBuf>,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PathTargets {
@@ -114,6 +116,18 @@ struct Manifest {
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     engine_registration_refresh: Option<PathBuf>,
+}
+impl Manifest {
+    fn agreement_accepted(&self) -> bool {
+        self.accepted_at > 0
+            && self.agreement.accepted
+            && self.agreement.version == AGREEMENT_VERSION
+            && self.agreement.hash == agreement().hash
+    }
+
+    fn current_installation(&self) -> bool {
+        self.complete && self.installed_version == BUILD_VERSION && self.agreement_accepted()
+    }
 }
 #[derive(Clone)]
 pub struct Layout {
@@ -362,6 +376,16 @@ fn owned_parent(path: &Path) -> Result<(), String> {
     Ok(())
 }
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    write_atomically(path, bytes, mode, |from, to| {
+        fs::rename(from, to).map_err(|e| e.to_string())
+    })
+}
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    publish: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
     owned_parent(path)?;
     if fs::symlink_metadata(path)
         .is_ok_and(|st| !st.is_file() || st.uid() != unsafe { libc::geteuid() })
@@ -369,17 +393,17 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         return Err(format!("Unsafe file: {}", path.display()));
     }
     let temporary = path.with_file_name(format!(".stackharbor-{}-{}", std::process::id(), now()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
     let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| e.to_string())?;
         f.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| e.to_string())?;
         f.write_all(bytes).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
-        fs::rename(&temporary, path).map_err(|e| e.to_string())
+        publish(&temporary, path)
     })();
     let _ = fs::remove_file(&temporary);
     result
@@ -500,24 +524,39 @@ fn lock(layout: &Layout) -> Result<fs::File, String> {
 
 pub fn binary(layout: &Layout) -> Result<PathBuf, String> {
     let manifest = layout.manifest()?;
+    let candidate = cached_path(layout, &manifest)?;
+    verify_binary(layout, candidate)?;
+    Ok(candidate.to_path_buf())
+}
+fn cached_path<'a>(layout: &Layout, manifest: &'a Manifest) -> Result<&'a Path, String> {
     let candidate = manifest
         .current
+        .as_deref()
         .ok_or("Complete desktop setup before starting the engine")?;
-    if !candidate.starts_with(layout.state.join("versions")) {
+    if candidate
+        .file_name()
+        .is_none_or(|name| name != "stackharbor")
+        || candidate.parent().and_then(Path::parent) != Some(&layout.state.join("versions"))
+    {
         return Err("Invalid cached CLI path".into());
     }
-    verify_binary(layout, &candidate)?;
     Ok(candidate)
 }
 pub fn refresh_engine_registration(layout: &Layout) -> Result<bool, String> {
     reconcile_engine_registration(layout, false)
 }
 
-pub fn status_with_engine_recovery(layout: &Layout) -> Result<SetupStatus, String> {
-    let recovery = reconcile_engine_registration(layout, true);
+pub fn status_with_recovery(layout: &Layout) -> Result<SetupStatus, String> {
+    let mut recovery = IntegrationRecovery::default();
+    if let Err(error) = restore_missing_integrations(layout, &mut recovery) {
+        recovery.issues.push(error);
+    }
+    let registration = reconcile_engine_registration(layout, true);
     let mut result = status(layout)?;
+    result.restored_paths = recovery.restored;
     if !result.complete {
-        if let Err(error) = recovery {
+        result.issues.extend(recovery.issues);
+        if let Err(error) = registration {
             result.issues.push(format!(
                 "Could not resume background engine registration: {error}"
             ));
@@ -536,13 +575,7 @@ fn reconcile_engine_registration(layout: &Layout, resume_only: bool) -> Result<b
     let _guard = INSTALL_LOCK.lock().map_err(|e| e.to_string())?;
     let _lock = lock(layout)?;
     let mut manifest = layout.manifest()?;
-    if !manifest.complete
-        || manifest.installed_version != BUILD_VERSION
-        || manifest.accepted_at == 0
-        || !manifest.agreement.accepted
-        || manifest.agreement.version != AGREEMENT_VERSION
-        || manifest.agreement.hash != agreement().hash
-    {
+    if !manifest.current_installation() {
         return Ok(false);
     }
     let pending = manifest.engine_registration_refresh.as_ref() == Some(&layout.bundle);
@@ -758,11 +791,7 @@ fn cache(layout: &Layout, manifest: &mut Manifest) -> Result<PathBuf, String> {
     let source = layout.bundled_binary();
     verify_binary(layout, &source)?;
     let bytes = fs::read(&source).map_err(|e| e.to_string())?;
-    let destination = layout
-        .state
-        .join("versions")
-        .join(format!("{BUILD_VERSION}-{}", hash(&bytes)))
-        .join("stackharbor");
+    let destination = cache_destination(layout, &bytes);
     let incompatible = crate::engine::Engine::existing()?
         .is_some_and(|endpoint| endpoint.build_version != BUILD_VERSION);
     if incompatible
@@ -785,6 +814,13 @@ fn cache(layout: &Layout, manifest: &mut Manifest) -> Result<PathBuf, String> {
     // Cache GC is intentionally conservative: all former clients remain usable
     // for live engine recovery until an explicit idle uninstall.
     Ok(destination)
+}
+fn cache_destination(layout: &Layout, bytes: &[u8]) -> PathBuf {
+    layout
+        .state
+        .join("versions")
+        .join(format!("{BUILD_VERSION}-{}", hash(bytes)))
+        .join("stackharbor")
 }
 fn compatibility(layout: &Layout) -> Vec<(String, PathBuf)> {
     [".codex", ".claude"]
@@ -922,37 +958,168 @@ fn desired(
     }
     Ok(items)
 }
-fn conflicts(layout: &Layout, manifest: &Manifest) -> Vec<Conflict> {
-    let mut found = Vec::new();
-    let paths = [
+fn required_integrations(layout: &Layout) -> impl Iterator<Item = (String, PathBuf)> {
+    [
         ("cli".into(), layout.cli()),
         ("skill".into(), layout.skill()),
     ]
     .into_iter()
-    .chain(compatibility(layout));
-    for (key, path) in paths {
+    .chain(compatibility(layout))
+}
+fn compatible_skill_paths(layout: &Layout, manifest: &Manifest) -> Vec<PathBuf> {
+    let skill = layout.skill();
+    if existing_owned_parent(&skill).is_err()
+        || !fs::symlink_metadata(&skill).is_ok_and(|st| st.uid() == unsafe { libc::geteuid() })
+    {
+        return Vec::new();
+    }
+    let Ok(root) = fs::canonicalize(&skill) else {
+        return Vec::new();
+    };
+    let managed = manifest.artifacts.get("skill").is_some_and(|artifact| {
+        artifact.path == skill && artifact.kind == "tree" && current_owned(artifact)
+    });
+    if !managed
+        && (!root.is_dir()
+            || !tree_hash(&layout.resources.join("skill"))
+                .is_ok_and(|expected| tree_hash(&root).is_ok_and(|actual| actual == expected)))
+    {
+        return Vec::new();
+    }
+    let mut paths = vec![skill];
+    paths.extend(compatibility(layout).into_iter().filter_map(|(_, path)| {
+        (existing_owned_parent(&path).is_ok()
+            && fingerprint(&path, "link").is_ok()
+            && fs::canonicalize(&path).is_ok_and(|target| target == root))
+        .then_some(path)
+    }));
+    paths
+}
+fn conflicts(layout: &Layout, manifest: &Manifest, compatible_skills: &[PathBuf]) -> Vec<Conflict> {
+    let mut found = Vec::new();
+    for (key, path) in required_integrations(layout) {
         if fs::symlink_metadata(&path).is_ok()
-            && !manifest.artifacts.get(&key).is_some_and(current_owned)
+            && !compatible_skills.contains(&path)
+            && !manifest
+                .artifacts
+                .get(&key)
+                .is_some_and(|artifact| artifact.path == path && current_owned(artifact))
         {
             found.push(Conflict { path: path.to_string_lossy().into_owned(), reason: "Existing entry is unowned or has been modified; explicit backed-up migration is required".into() });
         }
     }
     found
 }
+fn path_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+#[derive(Default)]
+struct IntegrationRecovery {
+    restored: Vec<PathBuf>,
+    issues: Vec<String>,
+}
+impl IntegrationRecovery {
+    fn record(&mut self, path: &Path, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.restored.push(path.to_path_buf()),
+            Err(error) => self.issues.push(format!(
+                "Could not restore integration at {}: {error}",
+                path.display()
+            )),
+        }
+    }
+}
+fn restore_missing_integrations(
+    layout: &Layout,
+    recovery: &mut IntegrationRecovery,
+) -> Result<(), String> {
+    if !layout.installed() {
+        return Ok(());
+    }
+    let observed = layout.manifest()?;
+    if !observed.current_installation()
+        || !(observed.current.as_deref().is_some_and(path_missing)
+            || observed
+                .artifacts
+                .values()
+                .any(|a| a.applied && path_missing(&a.path)))
+    {
+        return Ok(());
+    }
+    let _guard = INSTALL_LOCK.lock().map_err(|e| e.to_string())?;
+    let _lock = lock(layout)?;
+    let manifest = layout.manifest()?;
+    if !manifest.current_installation() {
+        return Ok(());
+    }
+    let cached = cached_path(layout, &manifest)?;
+    if path_missing(cached) {
+        let restore_cache = || {
+            let bundled = layout.bundled_binary();
+            verify_binary(layout, &bundled)?;
+            let bytes = fs::read(bundled).map_err(|e| e.to_string())?;
+            if cache_destination(layout, &bytes) != cached {
+                return Err(
+                    "The bundled CLI differs from the recorded cache. Run repair to update it."
+                        .into(),
+                );
+            }
+            write_atomically(cached, &bytes, 0o755, rename_exclusive)?;
+            verify_binary(layout, cached)
+        };
+        recovery.record(cached, restore_cache());
+    }
+    let targets = bash_login_profile(layout)
+        .and_then(|bash| path_targets(layout, bash))
+        .ok();
+    for (key, artifact) in desired(layout, cached, targets.as_ref())? {
+        let Some(recorded) = manifest.artifacts.get(&key) else {
+            continue;
+        };
+        if !recorded.applied
+            || recorded.path != artifact.path
+            || recorded.kind != artifact.kind
+            || recorded.fingerprint != artifact.fingerprint
+            || !path_missing(&artifact.path)
+        {
+            continue;
+        }
+        if artifact.kind == "path"
+            && (!recorded.path_file_created
+                || (key != ".zprofile" && bash_login_profile(layout).ok() != Some(key.as_str())))
+        {
+            continue;
+        }
+        if key == "cli" && verify_binary(layout, cached).is_err() {
+            continue;
+        }
+        if matches!(key.as_str(), ".codex" | ".claude")
+            && !compatible_skill_paths(layout, &manifest).contains(&layout.skill())
+        {
+            continue;
+        }
+        let result =
+            create_integration(layout, &artifact).and_then(|()| verify_artifact(&artifact));
+        recovery.record(&artifact.path, result);
+    }
+    Ok(())
+}
 pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
     let manifest = layout.manifest()?;
-    let accepted = manifest.accepted_at > 0
-        && manifest.agreement.accepted
-        && manifest.agreement.hash == agreement().hash
-        && manifest.agreement.version == AGREEMENT_VERSION;
+    let accepted = manifest.agreement_accepted();
     let background = service(0).unwrap_or_else(|e| format!("error: {e}"));
     let autostart = service(10).unwrap_or_else(|e| format!("error: {e}"));
-    let found = conflicts(layout, &manifest);
-    let mut required_keys = vec!["cli".to_string(), "skill".to_string()];
-    required_keys.extend(compatibility(layout).into_iter().map(|(name, _)| name));
-    let required = required_keys
-        .iter()
-        .all(|key| manifest.artifacts.get(key).is_some_and(matches));
+    let compatible_skills = compatible_skill_paths(layout, &manifest);
+    let found = conflicts(layout, &manifest, &compatible_skills);
+    let unverified: Vec<_> = required_integrations(layout)
+        .filter(|(key, path)| {
+            !compatible_skills.contains(path)
+                && !manifest
+                    .artifacts
+                    .get(key)
+                    .is_some_and(|artifact| &artifact.path == path && matches(artifact))
+        })
+        .collect();
     let bash = bash_login_profile(layout);
     let path_blocks_written = bash.as_ref().is_ok_and(|bash_profile| {
         [".zprofile", *bash_profile]
@@ -973,26 +1140,42 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
     if background != "enabled" {
         issues.push(format!("Background engine status: {background}. Review System Settings > General > Login Items & Extensions."));
     }
-    if let Some(current) = &manifest.current {
-        if let Err(e) = verify_binary(layout, current) {
-            issues.push(e);
+    match cached_path(layout, &manifest) {
+        Ok(current) if path_missing(current) => issues.push(integration_issue(current)),
+        Ok(current) => {
+            if let Err(error) = verify_binary(layout, current) {
+                issues.push(error);
+            }
         }
-    } else {
-        issues.push("Required cached command line program is not installed".into());
+        Err(_) if manifest.current.is_none() => {
+            issues.push("Required cached command line program is not installed".into());
+        }
+        Err(error) => issues.push(error),
     }
-    if manifest.artifacts.iter().any(|(key, artifact)| {
-        !bash
-            .as_ref()
-            .is_ok_and(|active| inactive_bash_artifact(key, artifact, active))
+    for (key, path) in &unverified {
+        if (manifest.complete || manifest.artifacts.contains_key(key))
+            && !found
+                .iter()
+                .any(|conflict| Path::new(&conflict.path) == path)
+        {
+            issues.push(integration_issue(path));
+        }
+    }
+    for (key, artifact) in &manifest.artifacts {
+        if artifact.kind == "path"
+            && !bash
+                .as_ref()
+                .is_ok_and(|active| inactive_bash_artifact(key, artifact, active))
             && !matches(artifact)
-    }) {
-        issues.push("Some integrations are missing or changed; repair is required".into());
+        {
+            issues.push(integration_issue(&artifact.path));
+        }
     }
     Ok(SetupStatus {
         complete: manifest.complete
             && manifest.installed_version == BUILD_VERSION
             && accepted
-            && required
+            && unverified.is_empty()
             && found.is_empty()
             && issues.is_empty(),
         version: BUILD_VERSION,
@@ -1014,7 +1197,15 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
         background: BackgroundState { status: background },
         conflicts: found,
         issues,
+        restored_paths: Vec::new(),
     })
+}
+fn integration_issue(path: &Path) -> String {
+    if path_missing(path) {
+        format!("Missing integration: {}", path.display())
+    } else {
+        format!("Integration did not verify: {}", path.display())
+    }
 }
 fn rename_exclusive(from: &Path, to: &Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
@@ -1024,6 +1215,45 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error().to_string())
+    }
+}
+fn create_integration(layout: &Layout, artifact: &Artifact) -> Result<(), String> {
+    owned_parent(&artifact.path)?;
+    match artifact.kind.as_str() {
+        "link" => {
+            symlink(Path::new(&artifact.fingerprint), &artifact.path).map_err(|e| e.to_string())
+        }
+        "path" => write_atomically(
+            &artifact.path,
+            PATH_BLOCK.as_bytes(),
+            0o600,
+            rename_exclusive,
+        ),
+        "tree" => {
+            let staging = layout.state.join(format!("skill-staging-{}", now()));
+            fs::create_dir(&staging).map_err(|e| e.to_string())?;
+            let staged = staging.join("skill");
+            let result = (|| {
+                copy_tree(&layout.resources.join("skill"), &staged)?;
+                if tree_hash(&staged)? != artifact.fingerprint {
+                    return Err("Bundled skill changed during installation".into());
+                }
+                rename_exclusive(&staged, &artifact.path)
+            })();
+            let _ = fs::remove_dir_all(staging);
+            result
+        }
+        _ => Err("Unknown owned artifact type".into()),
+    }
+}
+fn verify_artifact(artifact: &Artifact) -> Result<(), String> {
+    if matches(artifact) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Integration did not verify: {}",
+            artifact.path.display()
+        ))
     }
 }
 fn stage_artifact(
@@ -1137,23 +1367,9 @@ fn stage_artifact(
                 rename_exclusive(&artifact.path, artifact.backup.as_ref().unwrap())?;
             }
         }
-        if artifact.kind == "link" {
-            symlink(Path::new(&artifact.fingerprint), &artifact.path).map_err(|e| e.to_string())?;
-        } else {
-            let staging = layout.state.join(format!("skill-staging-{}", now()));
-            copy_tree(&layout.resources.join("skill"), &staging)?;
-            if tree_hash(&staging)? != artifact.fingerprint {
-                return Err("Bundled skill changed during installation".into());
-            }
-            rename_exclusive(&staging, &artifact.path)?;
-        }
+        create_integration(layout, &artifact)?;
     }
-    if !matches(&artifact) {
-        return Err(format!(
-            "Integration did not verify: {}",
-            artifact.path.display()
-        ));
-    }
+    verify_artifact(&artifact)?;
     artifact.applied = true;
     artifact.previous_fingerprint = None;
     manifest.artifacts.insert(key.into(), artifact);
@@ -1201,8 +1417,9 @@ pub fn setup(
     let result = (|| {
         let cached = cache(layout, &mut manifest)?;
         let desired = desired(layout, &cached, previewed_targets.as_ref())?;
+        let compatible_skills = compatible_skill_paths(layout, &manifest);
         if !migrate {
-            let found = conflicts(layout, &manifest);
+            let found = conflicts(layout, &manifest, &compatible_skills);
             if !found.is_empty() {
                 return Err("Existing integrations require explicit backed-up migration".into());
             }
@@ -1210,6 +1427,14 @@ pub fn setup(
         for (key, artifact) in desired {
             if bash == Some(key.as_str()) && bash_login_profile(layout)? != key {
                 return Err(PATH_TARGETS_CHANGED.into());
+            }
+            // Verification of an equivalent skill leaves its ownership with the user.
+            if compatible_skills.contains(&artifact.path)
+                && !manifest.artifacts.get(&key).is_some_and(|recorded| {
+                    recorded.path == artifact.path && current_owned(recorded)
+                })
+            {
+                continue;
             }
             stage_artifact(layout, &mut manifest, &key, artifact, migrate)?;
         }
@@ -1240,11 +1465,7 @@ pub fn setup(
 pub fn set_autostart(layout: &Layout, enabled: bool) -> Result<SetupStatus, String> {
     let _guard = INSTALL_LOCK.lock().map_err(|e| e.to_string())?;
     let manifest = layout.manifest()?;
-    if manifest.accepted_at == 0
-        || !manifest.agreement.accepted
-        || manifest.agreement.hash != agreement().hash
-        || manifest.agreement.version != AGREEMENT_VERSION
-    {
+    if !manifest.agreement_accepted() {
         return Err("Complete the current installation agreement first".into());
     }
     let _lock = lock(layout)?;
@@ -1275,11 +1496,7 @@ pub fn uninstall(
 ) -> Result<SetupStatus, String> {
     let _guard = INSTALL_LOCK.lock().map_err(|e| e.to_string())?;
     let mut manifest = layout.manifest()?;
-    if manifest.accepted_at == 0
-        || !manifest.agreement.accepted
-        || manifest.agreement.hash != agreement().hash
-        || manifest.agreement.version != AGREEMENT_VERSION
-    {
+    if !manifest.agreement_accepted() {
         return Err(
             "Accept the current installation agreement before uninstalling integrations".into(),
         );
@@ -1709,7 +1926,7 @@ mod tests {
         manifest.artifacts.insert("cli".into(), staged.clone());
         layout.save(&manifest).unwrap();
         let mut resumed = layout.manifest().unwrap();
-        assert!(conflicts(&layout, &resumed).is_empty());
+        assert!(conflicts(&layout, &resumed, &[]).is_empty());
         stage_artifact(&layout, &mut resumed, "cli", staged, false).unwrap();
         assert_eq!(
             fs::read_link(layout.cli()).unwrap(),
@@ -1733,7 +1950,100 @@ mod tests {
         assert!(matches(&manifest.artifacts["skill"]));
         fs::write(layout.skill().join("SKILL.md"), "user modified").unwrap();
         assert!(!matches(&manifest.artifacts["skill"]));
-        assert_eq!(conflicts(&layout, &manifest).len(), 1);
+        let compatible = compatible_skill_paths(&layout, &manifest);
+        assert_eq!(conflicts(&layout, &manifest, &compatible).len(), 1);
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+    #[test]
+    fn linked_skill_reuse_requires_the_complete_bundle_tree_and_shared_target() {
+        let layout = layout();
+        let manifest = Manifest::default();
+        let bundled = layout.resources.join("skill");
+        let source = layout.home.join("source-skill");
+        let other = layout.home.join("other-skill");
+        copy_tree(&bundled, &source).unwrap();
+        copy_tree(&bundled, &other).unwrap();
+        let skill = layout.skill();
+        let codex = layout.home.join(".codex/skills/stackharbor");
+        let claude = layout.home.join(".claude/skills/stackharbor");
+        for path in [&skill, &codex, &claude] {
+            owned_parent(path).unwrap();
+        }
+        symlink(&source, &skill).unwrap();
+        symlink("../../source-skill", &codex).unwrap();
+        symlink(&skill, &claude).unwrap();
+        let compatible = compatible_skill_paths(&layout, &manifest);
+        assert_eq!(compatible, [skill.clone(), codex.clone(), claude.clone()]);
+        assert!(conflicts(&layout, &manifest, &compatible).is_empty());
+
+        fs::remove_file(&codex).unwrap();
+        symlink(&other, &codex).unwrap();
+        fs::remove_file(&claude).unwrap();
+        symlink(layout.home.join("missing-skill"), &claude).unwrap();
+        let compatible = compatible_skill_paths(&layout, &manifest);
+        assert_eq!(compatible, [skill]);
+        let found = conflicts(&layout, &manifest, &compatible);
+        assert_eq!(found.len(), 2);
+        assert_eq!(Path::new(&found[0].path), codex);
+        assert_eq!(Path::new(&found[1].path), claude);
+
+        fs::remove_file(source.join("references/help.md")).unwrap();
+        let compatible = compatible_skill_paths(&layout, &manifest);
+        assert!(compatible.is_empty());
+        assert_eq!(conflicts(&layout, &manifest, &compatible).len(), 3);
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+    #[test]
+    fn automatic_recovery_restores_recorded_absences_and_preserves_user_entries() {
+        let layout = layout();
+        fs::create_dir(layout.home.join(".codex")).unwrap();
+        fs::create_dir(layout.home.join(".claude")).unwrap();
+        crate::private::directory(&layout.state).unwrap();
+        let cached = layout.state.join("versions/fixture/stackharbor");
+        atomic_write(&cached, b"unchanged fixture cache", 0o755).unwrap();
+        let targets = path_targets(&layout, ".bash_profile").unwrap();
+        let mut manifest = Manifest {
+            installed_version: BUILD_VERSION.into(),
+            current: Some(cached.clone()),
+            accepted_at: 1,
+            agreement: AgreementState {
+                version: AGREEMENT_VERSION.into(),
+                hash: agreement().hash,
+                accepted: true,
+            },
+            ..Default::default()
+        };
+        for (key, artifact) in desired(&layout, &cached, Some(&targets)).unwrap() {
+            stage_artifact(&layout, &mut manifest, &key, artifact, false).unwrap();
+        }
+        let codex = manifest.artifacts[".codex"].path.clone();
+        let claude = manifest.artifacts[".claude"].path.clone();
+        fs::remove_dir_all(layout.skill()).unwrap();
+        fs::remove_file(&codex).unwrap();
+        fs::remove_file(&claude).unwrap();
+        fs::write(&claude, "user entry").unwrap();
+        fs::remove_file(&targets.zsh).unwrap();
+        fs::remove_file(&targets.bash).unwrap();
+        fs::write(layout.home.join(".profile"), "user login profile").unwrap();
+
+        let mut recovery = IntegrationRecovery::default();
+        restore_missing_integrations(&layout, &mut recovery).unwrap();
+        assert!(recovery.restored.is_empty());
+        assert!(!layout.skill().exists());
+        manifest.complete = true;
+        layout.save(&manifest).unwrap();
+        let state = fs::read(layout.state.join("install.json")).unwrap();
+        restore_missing_integrations(&layout, &mut recovery).unwrap();
+        assert!(recovery.issues.is_empty());
+        assert_eq!(recovery.restored, [layout.skill(), codex, targets.zsh]);
+        assert_eq!(fs::read_to_string(claude).unwrap(), "user entry");
+        assert!(!targets.bash.exists());
+        assert_eq!(state, fs::read(layout.state.join("install.json")).unwrap());
+
+        let mut again = IntegrationRecovery::default();
+        restore_missing_integrations(&layout, &mut again).unwrap();
+        assert!(again.restored.is_empty());
+        assert!(again.issues.is_empty());
         fs::remove_dir_all(layout.home).unwrap();
     }
     #[test]

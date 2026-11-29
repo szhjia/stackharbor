@@ -1,4 +1,4 @@
-import { render, screen, within, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, within, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
@@ -22,20 +22,20 @@ beforeEach(() => {
 const identity = {session_id: "exact", workspace_id: "workspace", protocol_version: 1, capabilities: []};
 const node: Node = {id: "backend/api", name: "API service", project_id: "backend", kind: "service", state: "running", reason: "", ownership: "session", allowed_actions: ["restart", "stop"], resource_refs: [], depends_on: [], metric, ports: []};
 function session(): Session {
-  return {identity, root: "/work/fixture", pid: 123, available: true, stale: false, last_seen: null, started_at: new Date().toISOString(), snapshot: {identity, revision: 1, observed_at: new Date().toISOString(), nodes: [node, {...node, id: "build", name: "Build", kind: "task", state: "failed", reason: "Build failed", allowed_actions: ["start"]}], diagnostics: [], processes: [], containers: []}};
+  return {identity, root: "/work/fixture", pid: 123, available: true, stale: false, last_seen: null, started_at: new Date().toISOString(), snapshot: {identity, revision: 1, observed_at: new Date().toISOString(), nodes: [node, {...node, id: "backend/resource", name: "Local resource", kind: "resource"}, {...node, id: "build", name: "Build", kind: "task", state: "failed", reason: "Build failed", allowed_actions: ["start"]}], diagnostics: [], processes: [], containers: []}};
 }
 function mountDetail(current = session()) {
   const onPlan = vi.fn();
   function Detail() {
-    const [tab, setTab] = useState("services");
-    return <WorkspaceDetail session={current} sessions={[current]} resources={[]} now={Date.now()} connected onPlan={onPlan} tab={tab} target="" onTabChange={setTab} onTargetChange={() => {}} />;
+    const [tab, setTab] = useState("dependencies");
+    return <WorkspaceDetail session={current} now={Date.now()} connected onPlan={onPlan} tab={tab} target="" onTabChange={setTab} onTargetChange={() => {}} />;
   }
   render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><Detail /></MemoryRouter></QueryClientProvider>);
   return onPlan;
 }
-it("clears selection when leaving services and never operates on a hidden service from tasks", async () => {
+it("clears selection when leaving dependencies and never operates on a hidden resource from tasks", async () => {
   const onPlan = mountDetail();
-  await userEvent.click(screen.getByRole("checkbox", {name: "Select backend/api"}));
+  await userEvent.click(screen.getByRole("checkbox", {name: "Select backend/resource"}));
   await userEvent.click(screen.getByRole("tab", {name: "Tasks"}));
   expect(screen.queryByText("1 nodes selected")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", {name: "restart selected"})).not.toBeInTheDocument();
@@ -45,10 +45,10 @@ it("clears selection when leaving services and never operates on a hidden servic
 });
 it("searches visible names, ports and localized state and exposes hidden selection with a clear action", async () => {
   const current = session();
-  current.snapshot!.nodes.push({...node, id: "frontend/web", name: "Web client", state: "failed", ports: [{port: 5173, status: "external", reason: "Occupied", resource_refs: []}]});
+  current.snapshot!.nodes.push({...node, id: "frontend/web", name: "Web client", kind: "resource", state: "failed", ports: [{port: 5173, status: "external", reason: "Occupied", resource_refs: []}]});
   mountDetail(current);
-  const filter = screen.getByRole("textbox", {name: "Filter services"});
-  await userEvent.click(screen.getByRole("checkbox", {name: "Select backend/api"}));
+  const filter = screen.getByRole("textbox", {name: "Filter dependency resources"});
+  await userEvent.click(screen.getByRole("checkbox", {name: "Select backend/resource"}));
   fireEvent.change(filter, {target: {value: "Web client"}});
   expect(screen.getByRole("button", {name: "Node details: frontend/web"})).toBeVisible();
   expect(screen.getByText("1 selected outside this filter")).toBeVisible();
@@ -59,39 +59,78 @@ it("searches visible names, ports and localized state and exposes hidden selecti
   await userEvent.click(screen.getByRole("button", {name: "Clear search"}));
   expect(filter).toHaveValue("");
 });
-it("keeps literal all and default search terms instead of treating them as filter defaults", () => {
-  mountDetail();
-  const filter = screen.getByRole("textbox", {name: "Filter services"});
-  for (const value of ["all", "default"]) {
-    fireEvent.change(filter, {target: {value}});
-    expect(filter).toHaveValue(value);
-  }
-});
-it("offers port conflict review next to the affected node without a selection prerequisite", async () => {
+it("displays operation fields in separate columns and numbers the filtered rows", async () => {
   const current = session();
-  current.snapshot!.nodes = [{...node, state: "failed", reason: "Port is occupied", allowed_actions: ["start", "release"], ports: [{port: 5173, status: "external", reason: "Occupied", resource_refs: []}]}];
-  const onPlan = mountDetail(current);
-  expect(screen.getByText("Port is occupied")).toBeVisible();
-  await userEvent.click(screen.getByRole("button", {name: "Review port 5173 for backend/api"}));
-  expect(onPlan).toHaveBeenCalledWith([expect.objectContaining({action: "release", targets: ["backend/api"], port: 5173})]);
-});
-it("searches operation action and target, shows timestamps and links failures to exact logs", async () => {
-  const current = session();
-  const op: Operation = {id: "op1", session_id: "exact", action: "restart", state: "failed", created_at: "2026-10-15T01:00:00Z", updated_at: "2026-10-15T01:01:00Z", results: [{target: "frontend/web", state: "failed"}]};
-  vi.spyOn(api, "operations").mockResolvedValue([op]);
+  const op: Operation = {id: "op1", session_id: "exact", action: "restart", state: "failed", created_at: "2026-10-15T01:00:00Z", updated_at: "2026-10-15T01:01:00Z", results: [{target: "frontend/web", state: "failed", error: {code: "failed", message: "Port still occupied"}}]};
+  const earlier: Operation = {...op, id: "op2", action: "stop", created_at: "2026-10-15T00:00:00Z", results: []};
+  vi.spyOn(api, "operations").mockResolvedValue([earlier, op]);
   render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><Operations sessions={[current]} tracked={[]} connected onError={() => {}} /></MemoryRouter></QueryClientProvider>);
+  await screen.findByRole("button", {name: "1 target"});
+  const table = within(screen.getByRole("table", {name: "operations"}));
+  expect(table.getAllByRole("columnheader").map(header => header.textContent)).toEqual([
+    "No.", "Operation", "Session", "Workspace path", "Created", "Updated", "Result", "Per-target outcomes", "Control",
+  ]);
+  const [, firstRow, secondRow] = table.getAllByRole("row");
+  const [number, action, sessionID, path, created, updated] = within(firstRow).getAllByRole("cell");
+  expect(number).toHaveTextContent(/^1$/);
+  expect(action).toHaveTextContent(/^restart$/);
+  expect(table.queryByText("op1")).not.toBeInTheDocument();
+  expect(table.queryByText("frontend/web")).not.toBeInTheDocument();
+  expect(sessionID).toHaveTextContent("exact");
+  expect(within(path).getByRole("link", {name: current.root})).toHaveAttribute("href", "/workspaces/exact");
+  expect(created.querySelector("time")).toHaveAttribute("datetime", op.created_at);
+  expect(updated.querySelector("time")).toHaveAttribute("datetime", op.updated_at);
+  expect(within(secondRow).getAllByRole("cell")[0]).toHaveTextContent(/^2$/);
+
   const filter = await screen.findByRole("textbox", {name: "Filter operations"});
   fireEvent.change(filter, {target: {value: "frontend/web"}});
-  expect(screen.getByRole("link", {name: "Logs for frontend/web"})).toHaveAttribute("href", "/workspaces/exact/logs?target=frontend%2Fweb");
-  fireEvent.change(filter, {target: {value: "restart"}});
-  expect(screen.getByText("op1")).toBeVisible();
-  expect(document.querySelector('time[datetime="2026-10-15T01:00:00Z"]')).toBeVisible();
+  const trigger = table.getByRole("button", {name: "1 target"});
+  await userEvent.click(trigger);
+  const details = within(screen.getByRole("dialog", {name: "Operation details"}));
+  expect(details.getByText("Operation ID")).toBeVisible();
+  expect(details.getByRole("link", {name: "op1"})).toHaveAttribute("href", "/operations?session=exact&operation=op1&q=op1");
+  expect(details.getByText("Port still occupied")).toBeVisible();
+  expect(details.getByRole("link", {name: "Logs for frontend/web"})).toHaveAttribute("href", "/workspaces/exact/logs?target=frontend%2Fweb");
+  await userEvent.keyboard("{Escape}");
+  expect(trigger).toHaveFocus();
+  fireEvent.change(filter, {target: {value: "stop"}});
+  const [, filteredRow] = table.getAllByRole("row");
+  expect(within(filteredRow).getAllByRole("cell")[0]).toHaveTextContent(/^1$/);
+  expect(within(filteredRow).getByRole("button", {name: "Details"})).toBeVisible();
+});
+it("keeps the operation detail open and updates its contents during background refresh", async () => {
+  const current = session();
+  const createdAt = "2026-10-15T01:00:00Z";
+  const operation: Operation = {id: "op", session_id: "exact", action: "restart", state: "running", created_at: createdAt, updated_at: createdAt, results: []};
+  vi.spyOn(api, "operations").mockResolvedValue([operation]);
+  const cache = new QueryClient();
+  const page = (observed: Session) => <QueryClientProvider client={cache}><MemoryRouter>
+    <Operations sessions={[observed]} tracked={[]} connected onError={() => {}} />
+  </MemoryRouter></QueryClientProvider>;
+  const view = render(page(current));
+  await userEvent.click(await screen.findByRole("button", {name: "Details"}));
+  const dialog = screen.getByRole("dialog", {name: "Operation details"});
+
+  view.rerender(page({...current, last_seen: "2026-10-15T01:01:00Z"}));
+  expect(screen.getByRole("dialog", {name: "Operation details"})).toBe(dialog);
+
+  act(() => {
+    cache.setQueryData(["operations", "exact"], [{...operation, state: "succeeded", results: [{target: "backend/api", state: "succeeded"}]}]);
+  });
+  expect(await within(dialog).findByText("backend/api")).toBeVisible();
+  expect(within(dialog).getByText("succeeded")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", {name: "1 target"})).toHaveFocus();
 });
 it("recovers a bookmarked exact operation even after its session leaves discovery", async () => {
   const operation: Operation = {id: "ended-op", session_id: "ended-session", action: "close", state: "succeeded", created_at: "2026-10-15T01:00:00Z", updated_at: "2026-10-15T01:01:00Z", results: []};
   vi.spyOn(api, "operation").mockResolvedValue(operation);
   render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={["/operations?session=ended-session&operation=ended-op&q=ended-op"]}><Operations sessions={[]} tracked={[]} connected onError={() => {}} /></MemoryRouter></QueryClientProvider>);
-  expect(await screen.findByRole("link", {name: "ended-op"})).toHaveAttribute("href", "/operations?session=ended-session&operation=ended-op&q=ended-op");
+  expect(await screen.findByRole("link", {name: "ended-session"})).toHaveAttribute("href", "/workspaces/ended-session");
+  expect(screen.getByRole("cell", {name: "Unknown"})).toHaveAttribute("data-column", "path");
+  await userEvent.click(screen.getByRole("button", {name: "Details"}));
+  expect(screen.getByRole("link", {name: "ended-op"})).toHaveAttribute("href", "/operations?session=ended-session&operation=ended-op&q=ended-op");
   expect(api.operation).toHaveBeenCalledWith("ended-session", "ended-op");
 });
 it("keeps accepted operation tracking across a tab reload after the session disappears", async () => {
@@ -108,24 +147,25 @@ it("keeps accepted operation tracking across a tab reload after the session disa
   vi.spyOn(api, "operations").mockResolvedValue([op]);
   vi.spyOn(api, "operation").mockResolvedValue(op);
   const mount = () => render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
-  history.replaceState(null, "", "/workspaces/exact");
+  history.replaceState(null, "", "/");
   const first = mount();
   try {
-    await userEvent.click(await screen.findByRole("button", {name: "Actions for backend/api"}));
-    await userEvent.click(screen.getByRole("menuitem", {name: "Restart"}));
+    await userEvent.click(await screen.findByRole("button", {name: "Restart"}));
     await userEvent.click(await screen.findByRole("button", {name: "Confirm restart"}));
-    expect(await screen.findByRole("link", {name: "accepted-op"})).toBeVisible();
+    expect(await screen.findByRole("link", {name: "Inspect operations"})).toHaveAttribute("href", "/operations?session=exact&operation=accepted-op&q=accepted-op");
+    expect(location.pathname).toBe("/");
     first.unmount();
     inventoryRequest.mockResolvedValue({...inventory, sessions: []});
     history.replaceState(null, "", "/operations");
     mount();
+    await userEvent.click(await screen.findByRole("button", {name: "Details"}));
     expect(await screen.findByRole("link", {name: "accepted-op"})).toBeVisible();
   } finally { sessionStorage.clear(); vi.unstubAllGlobals(); }
 });
 it("searches translated service states", async () => {
   localStorage.setItem("stackharbor.language", "zh-CN");
   const current = session();
-  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><PreferencesProvider><WorkspaceDetail session={current} sessions={[current]} resources={[]} now={Date.now()} connected onPlan={() => {}} tab="tasks" target="" onTabChange={() => {}} onTargetChange={() => {}} /></PreferencesProvider></MemoryRouter></QueryClientProvider>);
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><PreferencesProvider><WorkspaceDetail session={current} now={Date.now()} connected onPlan={() => {}} tab="tasks" target="" onTabChange={() => {}} onTargetChange={() => {}} /></PreferencesProvider></MemoryRouter></QueryClientProvider>);
   try {
     fireEvent.change(screen.getByRole("textbox", {name: "筛选任务"}), {target: {value: "失败"}});
     expect(screen.getByRole("button", {name: "节点详情: build"})).toBeVisible();

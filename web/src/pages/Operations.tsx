@@ -1,19 +1,65 @@
 import { usePreferences } from "../lib/preferences";
 import { Link, useSearchParams } from "react-router";
-import { workspacePath } from "../routes";
-import { useQueries, useQueryClient, type Query } from "@tanstack/react-query";
-import { api, ApiFailure, actionableError } from "../api/client";
+import { operationPath, workspacePath } from "../routes";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { api, actionableError } from "../api/client";
 import type { Session, Operation } from "../api/types";
 import { terminalStates } from "../api/types";
 import { DataList } from "../components/DataList";
+import { DefinitionList } from "../components/DefinitionList";
 import { Status } from "../components/Status";
 import { Button } from "../components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
 import { Notice } from "../components/Notice";
 import type { ListColumn } from "../components/DataList";
-export interface Tracked {
-  session_id: string;
-  id: string;
-}
+import { exactOperationQuery } from "../lib/operation-query";
+import type { TrackedOperation } from "../lib/operation-tracking";
+import { ChevronRight } from "lucide-react";
+
+// TanStack mounts the cell renderer as a component. Keep it stable across refreshes.
+const OperationDetails: NonNullable<ListColumn<Operation>["cell"]> = ({ row }) => {
+  const {t: tr} = usePreferences();
+  const {id, session_id: sessionID, action, results, error} = row.original;
+  const count = results.length;
+  const label = count ? tr(count === 1 ? "1 target" : "{count} targets", {count}) : tr("Details");
+
+  return <Dialog>
+    <DialogTrigger asChild>
+      <Button type="button" variant="outline" size="sm">
+        {label}<ChevronRight data-icon="inline-end" aria-hidden="true" />
+      </Button>
+    </DialogTrigger>
+    <DialogContent className="max-h-(--dialog-max-height) overflow-y-auto sm:max-w-(--dialog-max-width)">
+      <DialogHeader className="pr-8">
+        <DialogTitle>{tr("Operation details")}</DialogTitle>
+        <DialogDescription className="wrap-anywhere">{tr(action)}</DialogDescription>
+      </DialogHeader>
+      <DefinitionList items={[{
+        label: tr("Operation ID"),
+        mono: true,
+        value: <DialogClose asChild><Link className="underline underline-offset-2" to={operationPath(sessionID, id)}>{id}</Link></DialogClose>,
+      }]} />
+      {error ? <p className="wrap-anywhere text-destructive">{error.message}</p> : null}
+      <section className="grid gap-2">
+        <h3 className="text-sm font-semibold">{tr("Per-target outcomes")}</h3>
+        {count ? <ul className="divide-y divide-border">
+          {results.map(result => <li key={result.target} className="grid gap-1.5 py-2 first:pt-0 last:pb-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mono min-w-0 flex-1">{result.target}</span>
+              <Status value={result.state} />
+              <DialogClose asChild>
+                <Link className="underline underline-offset-2" aria-label={tr("Logs for {name}", {name: result.target})}
+                  to={workspacePath(sessionID, "logs", result.target)}>{tr("Logs")}</Link>
+              </DialogClose>
+            </div>
+            {result.error ? <p className="caption wrap-anywhere">{result.error.message}</p> : null}
+          </li>)}
+        </ul> : <p className="caption">{tr("No target outcomes yet")}</p>}
+      </section>
+    </DialogContent>
+  </Dialog>;
+};
+
 export function Operations({
   sessions,
   tracked,
@@ -21,7 +67,7 @@ export function Operations({
   onError,
 }: {
   sessions: Session[];
-  tracked: Tracked[];
+  tracked: TrackedOperation[];
   connected: boolean;
   onError: (s: string) => void;
 }) {
@@ -42,20 +88,7 @@ export function Operations({
     })),
   });
   const exact = useQueries({
-    queries: [...requested.values()].map((o) => ({
-      queryKey: ["operation", o.session_id, o.id],
-      queryFn: () => api.operation(o.session_id, o.id),
-      retry: false,
-      refetchInterval: (q: Query<Operation>) => {
-        if (terminalStates.has(q.state.data?.state ?? "")) return false;
-        if (!q.state.error) return connected ? false : 5000;
-        // A missing exact session cannot answer repeated lookups. Keep the
-        // unknown outcome available for explicit retry or connection recovery.
-        if (!sessions.some(s => s.identity.session_id === o.session_id && s.available)
-          || (q.state.error instanceof ApiFailure && [404, 410].includes(q.state.error.status))) return false;
-        return Math.min(30000, 1000 * 2 ** Math.min(q.state.errorUpdateCount, 5));
-      },
-    })),
+    queries: [...requested.values()].map(operation => exactOperationQuery(operation, sessions, connected)),
   });
   const rows = new Map<string, Operation>();
   for (const query of [...lists, ...exact]) {
@@ -66,19 +99,45 @@ export function Operations({
   }
   const columns: ListColumn<Operation>[] = [
     {
+      id: "number",
+      header: tr("No."),
+      cell: ({ row }) => <span className="caption">{row.index + 1}</span>,
+    },
+    {
       accessorKey: "id",
       header: tr("Operation"),
-      cell: ({ row }) => (
-        <div className="record">
-          <strong>{tr(row.original.action)}</strong>
-          <Link to={workspacePath(row.original.session_id)}>{roots.get(row.original.session_id) ?? row.original.session_id}</Link>
-          <Link className="mono caption" to={`/operations?${new URLSearchParams({session: row.original.session_id, operation: row.original.id, q: row.original.id})}`}>{row.original.id}</Link>
-          <span className="mono caption">{tr("Session")}{" "}{row.original.session_id}
-          </span>
-          <span className="caption">{tr("Created")} · <time dateTime={row.original.created_at}>{new Date(row.original.created_at).toLocaleString(language)}</time></span>
-          {row.original.updated_at ? <span className="caption">{tr("Updated")} · <time dateTime={row.original.updated_at}>{new Date(row.original.updated_at).toLocaleString(language)}</time></span> : null}
-        </div>
-      ),
+      cell: ({ row }) => <strong className="wrap-anywhere">{tr(row.original.action)}</strong>,
+    },
+    {
+      accessorKey: "session_id",
+      header: tr("Session"),
+      cell: ({ row }) => {
+        const id = row.original.session_id;
+        return roots.get(id) ? <span className="mono caption">{id}</span>
+          : <Link className="mono caption" to={workspacePath(id)}>{id}</Link>;
+      },
+    },
+    {
+      id: "path",
+      header: tr("Workspace path"),
+      cell: ({ row }) => {
+        const id = row.original.session_id;
+        const root = roots.get(id);
+        return root ? <Link className="wrap-anywhere" to={workspacePath(id)}>{root}</Link>
+          : <span className="caption">{tr("Unknown")}</span>;
+      },
+    },
+    {
+      accessorKey: "created_at",
+      header: tr("Created"),
+      cell: ({ row }) => <time className="caption" dateTime={row.original.created_at}>{new Date(row.original.created_at).toLocaleString(language)}</time>,
+    },
+    {
+      accessorKey: "updated_at",
+      header: tr("Updated"),
+      cell: ({ row }) => row.original.updated_at
+        ? <time className="caption" dateTime={row.original.updated_at}>{new Date(row.original.updated_at).toLocaleString(language)}</time>
+        : <span className="caption">—</span>,
     },
     {
       accessorKey: "state",
@@ -88,19 +147,7 @@ export function Operations({
     {
       id: "results",
       header: tr("Per-target outcomes"),
-      cell: ({ row }) => (
-        <div className="record">
-          {row.original.results.map((r) => (
-            <span key={r.target}>
-              <Link className="mono" aria-label={tr("Logs for {name}", {name: r.target})} to={workspacePath(row.original.session_id, "logs", r.target)}>{r.target}</Link> · {tr(r.state)}
-              {r.error ? ` · ${r.error.message}` : ""}
-            </span>
-          ))}
-          {row.original.error ? (
-            <span>{row.original.error.message}</span>
-          ) : null}
-        </div>
-      ),
+      cell: OperationDetails,
     },
     {
       id: "cancel",
@@ -135,6 +182,8 @@ export function Operations({
         columns={columns}
         searchText={op => [op.id, op.session_id, roots.get(op.session_id), op.action, tr(op.action), op.state, tr(op.state), op.error?.message, ...op.results.flatMap(r => [r.target, r.state, tr(r.state), r.error?.message])].join(" ")}
         label="operations"
+        fill
+        loading={lists.some(query => query.isLoading) || exact.some(query => query.isLoading)}
         empty={tr("No recorded operations")}
         emptyDescription={tr("Reviewed actions appear here with their per-target results.")}
       />
