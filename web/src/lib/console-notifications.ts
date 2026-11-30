@@ -1,5 +1,10 @@
-import { useEffect } from "react";
+import { useQueries } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { terminalStates, type Session } from "../api/types";
+import { operationPath } from "../routes";
+import { exactOperationQuery } from "./operation-query";
+import type { TrackedOperation } from "./operation-tracking";
 
 const ids = {
   request: "console-request-error",
@@ -56,4 +61,33 @@ export function useConsoleNotifications({
     toast.warning(tr("Inventory unavailable"), {id: ids.inventory,
       description: inventoryError + tr(". Retrying discovery.")});
   }, [inventoryError, tr]);
+}
+
+export function useApplicationOperationNotifications(
+  sessions: Session[],
+  connected: boolean,
+  tr: (text: string) => string,
+  navigate: (path: string) => void,
+) {
+  const [pending, setPending] = useState<TrackedOperation[]>([]);
+  const queries = useQueries({queries: pending.map(operation => exactOperationQuery(operation, sessions, connected))});
+
+  useEffect(() => {
+    const settled = new Set<TrackedOperation>();
+    pending.forEach((operation, index) => {
+      const state = queries[index].data?.state;
+      if (!state || !terminalStates.has(state)) return;
+      settled.add(operation);
+      if (state === "succeeded") {
+        const path = operationPath(operation.session_id, operation.id);
+        toast.success(tr("Operation succeeded"), {
+          id: `application-success:${path}`,
+          action: {label: tr("Inspect operations"), onClick: () => navigate(path)},
+        });
+      }
+    });
+    if (settled.size) setPending(current => current.filter(operation => !settled.has(operation)));
+  }, [pending, queries, tr, navigate]);
+
+  return (operation: TrackedOperation) => setPending(current => [...current, operation].slice(-100));
 }

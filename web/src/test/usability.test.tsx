@@ -11,6 +11,7 @@ import { Resources } from "../pages/Resources";
 import { LogView } from "../components/LogView";
 import { PlanDialog } from "../components/PlanDialog";
 import { api } from "../api/client";
+import { operationKey } from "../lib/operation-query";
 import { PreferencesProvider } from "../lib/preferences";
 import { App } from "../App";
 
@@ -133,27 +134,40 @@ it("recovers a bookmarked exact operation even after its session leaves discover
   expect(screen.getByRole("link", {name: "ended-op"})).toHaveAttribute("href", "/operations?session=ended-session&operation=ended-op&q=ended-op");
   expect(api.operation).toHaveBeenCalledWith("ended-session", "ended-op");
 });
-it("keeps accepted operation tracking across a tab reload after the session disappears", async () => {
+it("notifies after an application operation succeeds and keeps its record after reload", async () => {
   sessionStorage.clear();
   vi.stubGlobal("EventSource", class { addEventListener() {} close() {} });
   const current = session();
   const total = {count: 0, known_memory_count: 0, known_cpu_count: 0, memory_bytes: null, cpu_percent: null, partial: false, sampled_at: null};
   const inventory = {sessions: [current], resources: [], totals: {processes: total, containers: total}, partial: false, collected_at: new Date().toISOString(), event_cursor: "event:1"};
   const op: Operation = {id: "accepted-op", session_id: "exact", action: "restart", state: "succeeded", created_at: new Date().toISOString(), updated_at: new Date().toISOString(), results: []};
+  const queued = {...op, state: "queued"};
   vi.spyOn(api, "bootstrap").mockResolvedValue({csrf: "test", expires_at: "2099"});
   const inventoryRequest = vi.spyOn(api, "inventory").mockResolvedValue(inventory);
   vi.spyOn(api, "plan").mockResolvedValue({id: "p", session_id: "exact", action: "restart", targets: [node.id], affected: [node.id], warnings: [], fingerprint: "f", expires_at: "2099-01-01T00:00:00Z"});
-  vi.spyOn(api, "submit").mockResolvedValue(op);
+  vi.spyOn(api, "submit").mockResolvedValue(queued);
   vi.spyOn(api, "operations").mockResolvedValue([op]);
-  vi.spyOn(api, "operation").mockResolvedValue(op);
-  const mount = () => render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
+  const lookup = vi.spyOn(api, "operation").mockResolvedValue(queued);
+  const mount = (client = new QueryClient()) => render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
   history.replaceState(null, "", "/");
-  const first = mount();
+  const cache = new QueryClient();
+  const first = mount(cache);
   try {
     await userEvent.click(await screen.findByRole("button", {name: "Restart"}));
     await userEvent.click(await screen.findByRole("button", {name: "Confirm restart"}));
-    expect(await screen.findByRole("link", {name: "Inspect operations"})).toHaveAttribute("href", "/operations?session=exact&operation=accepted-op&q=accepted-op");
+    const table = within(screen.getByRole("table", {name: "Applications"}));
+    expect(await table.findByText("Operation queued")).toBeVisible();
+    expect(screen.queryByText("Operation succeeded")).not.toBeInTheDocument();
+    lookup.mockResolvedValue(op);
+    act(() => { cache.setQueryData(operationKey("exact", "accepted-op"), op); });
+    const notice = (await screen.findByText("Operation succeeded")).closest<HTMLElement>("[data-sonner-toast]")!;
+    expect(notice).toHaveAttribute("data-type", "success");
+    expect(table.queryByText("Operation succeeded")).not.toBeInTheDocument();
+    expect(table.queryByRole("link", {name: "Inspect operations"})).not.toBeInTheDocument();
     expect(location.pathname).toBe("/");
+    within(notice).getByRole("button", {name: "Inspect operations"}).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(location.pathname + location.search).toBe("/operations?session=exact&operation=accepted-op&q=accepted-op");
     first.unmount();
     inventoryRequest.mockResolvedValue({...inventory, sessions: []});
     history.replaceState(null, "", "/operations");

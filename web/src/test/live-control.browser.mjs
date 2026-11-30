@@ -54,12 +54,19 @@ export async function checkLiveControl(page, fixture, out) {
   const selectedURL = page.url();
   await review('Restart');
   const accepted = await accept('restart');
+  const success = page.locator('[data-sonner-toast][data-type="success"]').filter({hasText: 'Operation succeeded'});
+  await expect(success).toHaveCount(1);
   await expect(page).toHaveURL(selectedURL);
-  await expect(cafe.getByRole('link', {name: 'Inspect operations'})).toHaveAttribute('href', new RegExp(accepted.id));
+  await expect(cafe.getByText('Operation succeeded', {exact: true})).toHaveCount(0);
+  await expect(cafe.getByRole('link', {name: 'Inspect operations'})).toHaveCount(0);
   await expect(page.getByRole('complementary', {name: 'Cafe API'})).toBeVisible();
+  await success.getByRole('button', {name: 'Inspect operations', exact: true}).click();
+  await expect(page).toHaveURL(`${base}/operations?${new URLSearchParams({session: sid, operation: accepted.id, q: accepted.id})}`);
+  await page.goBack();
   await page.reload();
   await expect(page).toHaveURL(selectedURL);
-  await expect(cafe.getByRole('link', {name: 'Inspect operations'})).toHaveAttribute('href', new RegExp(accepted.id));
+  await expect(cafe.getByRole('link', {name: 'Inspect operations'})).toHaveCount(0);
+  await expect(success).toHaveCount(0);
   expect(await page.evaluate(id => JSON.parse(sessionStorage.getItem('stackharbor.tracked-operations')).some(op => op.id === id), accepted.id)).toBe(true);
   await page.screenshot({path: `${out}/accepted-after-reload.png`, fullPage: true});
   await review('Stop');
@@ -161,7 +168,7 @@ export async function checkLiveControl(page, fixture, out) {
   await page.screenshot({path: `${out}/ended-session-mobile.png`, fullPage: true});
   expect(errors).toEqual([]);
   const result = {accepted: accepted.id, dropped: dropped.id, droppedSubmissions: submits, errors,
-    checks: ['real port observation and search', 'standalone logs and start/stop/restart', 'accepted operation reload', 'conflict release scoped to fixture PID', 'changed plan refused', 'logs copy/pause/resume', 'SSE reconnect', 'accepted response loss without retry', 'exact operation bookmark', 'ended session unknown outcome', 'mobile overflow']};
+    checks: ['real port observation and search', 'standalone logs and start/stop/restart', 'success toast and exact operation action', 'accepted operation reload without replay', 'conflict release scoped to fixture PID', 'changed plan refused', 'logs copy/pause/resume', 'SSE reconnect', 'accepted response loss without retry', 'exact operation bookmark', 'ended session unknown outcome', 'mobile overflow']};
   await writeFile(`${out}/result.json`, JSON.stringify(result, null, 2));
   return result;
 }

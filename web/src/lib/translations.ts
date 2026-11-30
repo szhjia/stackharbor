@@ -338,6 +338,7 @@ export const zhCN: Record<string, string> = {
   "Batch operations": "批量操作",
   "{count} applications selected": "已选择 {count} 个应用",
   "Operation {state}": "操作{state}",
+  "Operation succeeded": "操作成功",
   "Operation outcome unknown": "操作结果待核对",
   "Loading logs…": "正在加载日志…",
   "This session does not provide logs.": "会话未提供日志。",

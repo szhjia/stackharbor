@@ -350,7 +350,7 @@ export function ApplicationsPage() {
                           to={logsPath(row)} state={{applicationListKey: locationKey}}>{tr("Logs")}</Link>
                       </Button>
                     </div>
-                    {result ? <p className="application-operation caption" role="status">
+                    {result && result !== "succeeded" ? <p className="application-operation caption" role="status">
                       {verifying ? tr(result) : tr("Operation {state}", {state: tr(result)})}{" "}
                       <Link to={operation && !uncertainSubmission ? operationPath(operation.session_id, operation.id) : "/operations"}>
                         {tr("Inspect operations")}

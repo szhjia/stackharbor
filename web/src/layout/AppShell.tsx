@@ -18,7 +18,7 @@ import { AppContent } from "./AppContent";
 import { readTrackedOperations, rememberTrackedOperations, type TrackedOperation } from "../lib/operation-tracking";
 import { operationKey } from "../lib/operation-query";
 import { applicationKey, workspaceName } from "../lib/applications";
-import { useConsoleNotifications } from "../lib/console-notifications";
+import { useApplicationOperationNotifications, useConsoleNotifications } from "../lib/console-notifications";
 import { workspaceCatalogueQuery } from "../desktop/workspace-query";
 import { isDesktop } from "../desktop/bridge";
 
@@ -135,6 +135,7 @@ export function AppShell() {
   const logSelection = sessionID && logTarget !== undefined && (!isApplicationLogs || (logApplication && current?.identity.capabilities.includes("logs")))
     ? {session: sessionID, target: logTarget} : undefined;
   const status = useEvents(auth === "ready", data?.event_cursor, logSelection, expire);
+  const notifyOnApplicationCompletion = useApplicationOperationNotifications(sessions, status === "Live", tr, navigate);
   const applicationName = logApplication && (logApplication.name || logApplication.id);
   useEffect(() => {
     const workspace = current && workspaceName(current.root);
@@ -210,6 +211,7 @@ export function AppShell() {
             return next;
           });
           cache.setQueryData(operationKey(op.session_id, op.id), op);
+          notifyOnApplicationCompletion({session_id: op.session_id, id: op.id});
         }
         setTracked((old) => [
           ...old.filter((t) => t.id !== op.id || t.session_id !== op.session_id),
