@@ -94,7 +94,7 @@ shadcn/tailwind.css are MIT, covered by the shadcn license below.
 - react-dom 19.3.0 (MIT): licenses/npm__react-dom-19.3.0-LICENSE
 - react-remove-scroll 2.7.2 (MIT): licenses/npm__react-remove-scroll-2.7.2-LICENSE
 - react-remove-scroll-bar 2.3.8 (MIT): licenses/npm__react-remove-scroll-bar-2.3.8-LICENSE (upstream LICENSE at8ca9ba5ea52de03308fe8ced94f7b159a44d28ff; npm tarball omits it)
-- react-router 8.4.0 (MIT): licenses/npm__react-router-8.4.0-LICENSE.md
+- react-router 8.5.1 (MIT): licenses/npm__react-router-8.5.1-LICENSE.md
 - react-style-singleton 2.2.3 (MIT): licenses/npm__react-style-singleton-2.2.3-LICENSE
 - scheduler 0.28.0 (MIT): licenses/npm__scheduler-0.28.0-LICENSE
 - shadcn 4.21.1 copied components and CSS (MIT): licenses/npm__shadcn-4.21.1-LICENSE.md
