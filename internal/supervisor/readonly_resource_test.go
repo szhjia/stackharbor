@@ -146,6 +146,31 @@ esac
 	return s, filepath.Join(root, "calls")
 }
 
+func TestClosePreservesPersistentDependents(t *testing.T) {
+	s, calls := readonlyResourceSession(t, "compose")
+	s.entries["resource/db"].spec.Resource.Lifetime = "session"
+	backend := NewControlBackend(s, control.Identity{})
+	request := control.PlanRequest{Action: "close"}
+	ctx := t.Context()
+	plan, err := backend.PlanState(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(plan.Affected, []string{"resource/db"}) || !slices.Contains(plan.Warnings, "Persistent resource resource/managed is preserved") {
+		t.Fatalf("close preview lost the lifetime boundary: %+v", plan)
+	}
+	if _, err := backend.Execute(ctx, request, plan); err != nil {
+		t.Fatal(err)
+	}
+	commands, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(commands); got != "stop db\n" {
+		t.Fatalf("close changed resources outside its plan: %q", got)
+	}
+}
+
 func TestControlStopRestartPreservesObserveOnlyResources(t *testing.T) {
 	for _, adapter := range []string{"compose", "existing-container"} {
 		actions := []string{"stop", "restart", "docker-stop", "docker-restart"}

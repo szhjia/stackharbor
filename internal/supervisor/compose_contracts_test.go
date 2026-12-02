@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/docker"
 	"github.com/szhjia/stackharbor/internal/model"
@@ -11,6 +12,36 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestReplacementDuringSharedConsumerCheckConflicts(t *testing.T) {
+	s, _, calls := multiFileSession(t)
+	scriptPath := filepath.Join(s.workspace.Root, "docker")
+	script, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := false
+	b := NewControlBackendWithImpact(s, control.Identity{}, func(_ context.Context, p control.Plan) error {
+		checked = true
+		if p.Stop == nil || len(p.Stop.Containers) != 1 {
+			t.Fatalf("expected one physical stop, got %+v", p.Stop)
+		}
+		return os.WriteFile(scriptPath, []byte(strings.ReplaceAll(string(script), "db-id", "replacement-id")), 0700)
+	})
+	req := control.PlanRequest{Action: "stop", Targets: []string{"resource/db"}}
+	plan, err := b.PlanState(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.Execute(t.Context(), req, plan)
+	var api *control.APIError
+	if !checked || !errors.As(err, &api) || api.Code != "plan_conflict" {
+		t.Fatalf("replacement should conflict before Docker stop: %v", err)
+	}
+	if out, _ := os.ReadFile(calls); len(out) != 0 {
+		t.Fatalf("stop reached Docker: %s", out)
+	}
+}
 
 func multiFileSession(t *testing.T) (*Session, string, string) {
 	t.Helper()

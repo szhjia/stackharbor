@@ -22,6 +22,7 @@ type ServiceSnapshot struct {
 	MetricError                   string
 	Ports                         []PortObservation
 	ReadinessChecked              bool
+	DockerDependencies            []string
 }
 type Event struct {
 	Time          time.Time
@@ -44,6 +45,7 @@ type DockerSnapshot struct {
 type Snapshot struct {
 	ObservedAt              time.Time
 	Docker                  []DockerSnapshot
+	LegacyDocker            []DockerSnapshot
 	DockerFile, DockerError string
 	Root                    string
 	Projects                []Project

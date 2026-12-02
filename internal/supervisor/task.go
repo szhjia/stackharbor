@@ -30,6 +30,13 @@ type taskStatus struct {
 	TargetRevisions []string `json:"target_revisions"`
 }
 
+// TaskWriteJournal retains uncertainty across a task's apply and verify
+// commands. BeginTaskWrite returns an optional confirmation for this attempt.
+// Its verification cannot resolve an earlier attempt's effects.
+type TaskWriteJournal interface {
+	BeginTaskWrite(model.ServiceID) (confirm func() error, err error)
+}
+
 func (s *Session) phase(id model.ServiceID, gen uint64, state, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -355,6 +362,19 @@ func (s *Session) runTask(ctx context.Context, id model.ServiceID, gen uint64, s
 			}
 		}
 	}
+	var confirmWrite func() error
+	if s.taskWrites != nil && (t.Effect == "schema-write" || t.Effect == "environment-write" || t.Effect == "data-write") {
+		if err := ctx.Err(); err != nil {
+			fail(err)
+			return
+		}
+		var err error
+		confirmWrite, err = s.taskWrites.BeginTaskWrite(id)
+		if err != nil {
+			fail(fmt.Errorf("Unable to persist task write intent: %w", err))
+			return
+		}
+	}
 	s.mu.Lock()
 	if e := s.entries[id]; e.gen == gen {
 		e.writeStarted = t.Effect == "schema-write"
@@ -383,6 +403,12 @@ func (s *Session) runTask(ctx context.Context, id model.ServiceID, gen uint64, s
 		v, parseErr := parseStatus(code, text)
 		if parseErr != nil || code != 0 || checkScope(v, t.Verify.RequiredScope) != nil || fmt.Sprint(checkedTarget) != fmt.Sprint(v.TargetRevisions) {
 			fail(errors.New("Verification failed; dependents remain blocked"))
+			return
+		}
+	}
+	if confirmWrite != nil {
+		if err := confirmWrite(); err != nil {
+			fail(fmt.Errorf("Unable to persist verified task result: %w", err))
 			return
 		}
 	}
@@ -437,7 +463,7 @@ func (s *Session) completeNode(id model.ServiceID, gen uint64, err error) {
 		s.readyResult(e, err)
 	}
 }
-func (s *Session) runResource(ctx context.Context, id model.ServiceID, gen uint64, spec model.Service, fail func(error)) {
+func (s *Session) runResource(ctx context.Context, id model.ServiceID, gen uint64, spec model.Service, selected bool, fail func(error)) {
 	r := spec.Resource
 	m := s.resources[id]
 	rows, why := m.Observe(ctx)
@@ -449,7 +475,12 @@ func (s *Session) runResource(ctx context.Context, id model.ServiceID, gen uint6
 			e.resourceMutation = true
 		}
 		s.mu.Unlock()
-		actionErr := m.Action(ctx, "start", []string{r.Service})
+		var actionErr error
+		if selected {
+			actionErr = m.Action(ctx, "start", []string{r.Service})
+		} else {
+			actionErr = m.StartDependency(ctx, r.Service)
+		}
 		rows, why = m.Observe(ctx)
 		s.rememberResourceObservation(id, gen, r.Service, rows, why, true)
 		if actionErr != nil {
@@ -457,7 +488,7 @@ func (s *Session) runResource(ctx context.Context, id model.ServiceID, gen uint6
 			return
 		}
 		available, identity = resourceAvailable(r, rows)
-		if r.Adapter == "existing-container" && !available {
+		if (r.Adapter == "existing-container" || !selected) && !available {
 			deadline := time.NewTimer(60 * time.Second)
 			defer deadline.Stop()
 			ticker := time.NewTicker(500 * time.Millisecond)

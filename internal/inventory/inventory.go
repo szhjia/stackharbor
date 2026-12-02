@@ -18,11 +18,14 @@ type Source interface {
 	ListSessions(context.Context) ([]supervisor.SessionInfo, error)
 	Connect(context.Context, supervisor.SessionInfo) (SnapshotClient, error)
 }
-type ProductionSource struct{}
+type ProductionSource struct{ Namespace string }
 
-func (ProductionSource) ListSessions(ctx context.Context) ([]supervisor.SessionInfo, error) {
+func (source ProductionSource) ListSessions(ctx context.Context) ([]supervisor.SessionInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if source.Namespace != "" {
+		return supervisor.ListSessionsIn(source.Namespace)
 	}
 	return supervisor.ListSessions()
 }

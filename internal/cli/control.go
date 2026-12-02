@@ -255,7 +255,9 @@ func runControlWithInteraction(ctx context.Context, command string, args []strin
 		fmt.Fprintln(errOut, "Workspace has a terminal-owned session; close it explicitly before starting in daemon mode")
 		return 2
 	}
-	if !found && (daemon || command == "start" && engine.ManagedEnabled()) {
+	createManaged := !found && (daemon || command == "start" && engine.ManagedEnabled())
+	checkManagedConfig := found && info.OwnerKind == "engine" && *workspace != "" && (daemon || command == "start")
+	if createManaged || checkManagedConfig {
 		info, e = openManagedSession(ctx, canonical, *workspace)
 		if e != nil {
 			return controlFailure(errOut, e)
@@ -353,7 +355,7 @@ func runControlWithInteraction(ctx context.Context, command string, args []strin
 		fmt.Fprintln(errOut, "No managed services or resources are configured for workspace startup")
 		return 2
 	}
-	impact, e := collectControlImpact(ctx, info, plan)
+	impact, e := collectControlImpact(ctx, plan)
 	if e != nil {
 		return controlFailure(errOut, e)
 	}
@@ -378,7 +380,7 @@ func runControlWithInteraction(ctx context.Context, command string, args []strin
 	}
 	// Confirmation may take time. Refresh cross-workspace consumers immediately
 	// before writing; server plan expiry/fingerprint and resource locks still guard.
-	impact, e = collectControlImpact(ctx, info, plan)
+	impact, e = collectControlImpact(ctx, plan)
 	if e != nil {
 		return controlFailure(errOut, e)
 	}
@@ -391,7 +393,7 @@ func runControlWithInteraction(ctx context.Context, command string, args []strin
 	op, e := client.Submit(ctx, control.SubmitRequest{PlanID: plan.ID, IdempotencyKey: control.NewIdempotencyKey(plan.ID)})
 	if e != nil {
 		var api *control.APIError
-		if errors.As(e, &api) && api.Code != "unavailable" {
+		if errors.As(e, &api) && !sessionapi.SubmitOutcomeUnknown(e) {
 			return controlFailure(errOut, e)
 		}
 		fmt.Fprintf(errOut, "Submission result unknown; plan %s. Do not reexecute without querying operations. %s\n", plan.ID, e)
@@ -433,9 +435,9 @@ func confirmControl(in io.Reader, out io.Writer, prompt string) bool {
 	line, e := bufio.NewReader(in).ReadString('\n')
 	return (e == nil || e == io.EOF) && (strings.EqualFold(strings.TrimSpace(line), "y") || strings.EqualFold(strings.TrimSpace(line), "yes"))
 }
-func collectControlImpact(ctx context.Context, info supervisor.SessionInfo, plan control.Plan) (inventory.Impact, error) {
+func collectControlImpact(ctx context.Context, plan control.Plan) (inventory.Impact, error) {
 	inv, e := inventory.New(nil, inventory.Options{}).Collect(ctx)
-	return inventory.SharedImpact(inv, info.SessionID, plan.Action, plan.Affected), e
+	return inventory.PlanImpact(inv, plan), e
 }
 func addImpactWarnings(plan *control.Plan, impact inventory.Impact) {
 	if impact.Partial {
@@ -467,7 +469,7 @@ func controlFailure(out io.Writer, e error) int {
 	var api *control.APIError
 	if errors.As(e, &api) {
 		switch api.Code {
-		case "unsupported_protocol", "version_conflict", "recovery_conflict", "engine_conflict", "invalid_request", "forbidden", "identity_conflict", "idempotency_conflict", "plan_expired", "plan_conflict", "shared_consumers":
+		case "unsupported_protocol", "version_conflict", "recovery_conflict", "engine_conflict", "invalid_request", "forbidden", "identity_conflict", "idempotency_conflict", "plan_expired", "plan_conflict", "shared_consumers", "shared_resource_conflict":
 			return 2
 		case "result_unknown", "operation_expired":
 			return 3

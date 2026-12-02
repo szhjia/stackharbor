@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,10 @@ import (
 )
 
 type testBackend struct{ identity control.Identity }
+
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func (b testBackend) Snapshot(context.Context) (control.Snapshot, error) {
 	return control.Snapshot{Identity: b.identity}, nil
@@ -211,6 +217,46 @@ func TestErrorStatusMapping(t *testing.T) {
 		if got := StatusCode(&control.APIError{Code: tc.code}); got != tc.status {
 			t.Errorf("%s=%d", tc.code, got)
 		}
+	}
+}
+
+func TestSubmitDistinguishesMissingReplyFromRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		unknown    bool
+		code       string
+	}{
+		{"accepted", `{"data":{"id":"operation","session_id":"session"}}`, 202, false, ""},
+		{"known rejection", `{"error":{"code":"unavailable","message":"journal write rejected"}}`, 503, false, "unavailable"},
+		{"private deadline", `{"error":{"code":"outcome_unknown","message":"submission timed out before acknowledgement"}}`, 503, true, "outcome_unknown"},
+		{"legacy private deadline", `{"error":{"code":"unavailable","message":"request timed out"}}`, 503, true, "unavailable"},
+		{"truncated reply", `{"data":`, 202, true, "unavailable"},
+		{"null acknowledgement", `{"data":null}`, 202, true, "unavailable"},
+		{"unbound acknowledgement", `{"data":{"id":"operation","session_id":"other"}}`, 202, true, "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &Client{
+				handshake: Handshake{Identity: control.Identity{SessionID: "session"}},
+				http: &http.Client{Transport: testRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				})},
+			}
+			op, err := client.Submit(context.Background(), control.SubmitRequest{PlanID: "plan", IdempotencyKey: "plan:nonce"})
+			if SubmitOutcomeUnknown(err) != tc.unknown {
+				t.Fatalf("wrong submission certainty: %v", err)
+			}
+			if tc.code == "" {
+				if err != nil || op.ID != "operation" {
+					t.Fatalf("wrong accepted reply: %v %v", op, err)
+				}
+			} else {
+				var api *control.APIError
+				if !errors.As(err, &api) || api.Code != tc.code {
+					t.Fatalf("wrong API code: %v", err)
+				}
+			}
+		})
 	}
 }
 func TestServerClosePreservesCoordinatorAndReplacementSocket(t *testing.T) {

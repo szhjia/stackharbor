@@ -19,30 +19,49 @@ import (
 )
 
 var sessionIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+var workspaceIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 // ReadCompletion returns only a durable terminal result for this exact session.
 // A missing or interrupted finalization is unknown, never inferred success.
 func ReadCompletion(cache, sessionID string) (control.Operation, error) {
+	record, err := readSessionCompletion(cache, sessionID)
+	return record.Operation, err
+}
+
+// ReadSessionOperationCompletion recovers an exact close result in a known
+// namespace. The journal is bound to its original workspace at publication.
+func ReadSessionOperationCompletion(cache, sessionID, operationID string) (control.Operation, error) {
+	record, err := readSessionCompletion(cache, sessionID)
+	if err != nil {
+		return control.Operation{}, err
+	}
+	if operationID == "" || record.ID != operationID || !workspaceIDPattern.MatchString(record.WorkspaceID) {
+		return control.Operation{}, &control.APIError{Code: "result_unknown", Message: "No bound terminal record for this operation"}
+	}
+	return record.Operation, nil
+}
+
+func readSessionCompletion(cache, sessionID string) (completionRecord, error) {
 	if !sessionIDPattern.MatchString(sessionID) {
-		return control.Operation{}, fmt.Errorf("invalid session ID")
+		return completionRecord{}, fmt.Errorf("invalid session ID")
 	}
 	dir := filepath.Join(cache, "completions")
 	if err := sessionapi.ValidatePrivateDirectory(dir); err != nil {
-		return control.Operation{}, err
+		return completionRecord{}, err
 	}
 	lock, err := readJournalLock(dir)
 	if err != nil {
-		return control.Operation{}, err
+		return completionRecord{}, err
 	}
 	defer lock.Close()
-	op, err := readCompletion(filepath.Join(dir, sessionID+".json"))
+	record, err := readCompletionRecord(filepath.Join(dir, sessionID+".json"))
 	if err != nil {
-		return op, err
+		return record, err
 	}
-	if op.SessionID != sessionID || op.Action != "close" || time.Since(op.UpdatedAt) >= 24*time.Hour || !terminal(op.State) {
-		return control.Operation{}, &control.APIError{Code: "result_unknown", Message: "Session completion is unknown or expired"}
+	if record.SessionID != sessionID || !terminalClose(record.Operation) {
+		return completionRecord{}, &control.APIError{Code: "result_unknown", Message: "Session completion is unknown or expired"}
 	}
-	return op, nil
+	return record, nil
 }
 
 // Readers share the writer's journal lock through its rename and directory
@@ -85,6 +104,10 @@ func readJournalLock(dir string) (*os.File, error) {
 }
 func terminal(state string) bool {
 	return state == "succeeded" || state == "failed" || state == "partial" || state == "canceled"
+}
+
+func terminalClose(op control.Operation) bool {
+	return op.Action == "close" && time.Since(op.UpdatedAt) < 24*time.Hour && terminal(op.State)
 }
 
 type completionRecord struct {
@@ -306,7 +329,7 @@ func ReadOperationCompletion(cache, canonicalRoot, operationID string) (control.
 		if record.ID != operationID || record.WorkspaceID != workspaceID || !sessionIDPattern.MatchString(record.SessionID) || entry.Name() != record.SessionID+".json" {
 			continue
 		}
-		if record.Action != "close" || time.Since(record.UpdatedAt) >= 24*time.Hour || !terminal(record.State) {
+		if !terminalClose(record.Operation) {
 			return control.Operation{}, unknown
 		}
 		return record.Operation, nil

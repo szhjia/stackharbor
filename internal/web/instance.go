@@ -52,6 +52,10 @@ func normalizedPort(o Options) int {
 	return o.Port
 }
 func namespacePath(namespace string) (string, error) {
+	return resolveNamespacePath(namespace, true)
+}
+
+func resolveNamespacePath(namespace string, create bool) (string, error) {
 	if namespace == "" {
 		namespace = os.Getenv("STACKHARBOR_CACHE_DIR")
 	}
@@ -67,7 +71,7 @@ func namespacePath(namespace string) (string, error) {
 		return "", err
 	}
 	st, err := os.Lstat(abs)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) && create {
 		if err = supervisor.EnsurePrivateDirectory(abs); err != nil {
 			return "", err
 		}

@@ -339,6 +339,10 @@ func remoteSnapshot(w model.Workspace, snapshot control.Snapshot) model.Snapshot
 			ports = append(ports, fmt.Sprintf("%s:%d", endpoint.Host, endpoint.Port))
 		}
 		docker.Ports = strings.Join(ports, ", ")
+		if container.LegacyDependency {
+			out.LegacyDocker = append(out.LegacyDocker, docker)
+			continue
+		}
 		out.Docker = append(out.Docker, docker)
 		out.DockerFile = "Engine-managed Compose"
 	}

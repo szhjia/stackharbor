@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/szhjia/stackharbor/internal/config"
 	"github.com/szhjia/stackharbor/internal/docker"
+	"github.com/szhjia/stackharbor/internal/graph"
 	"github.com/szhjia/stackharbor/internal/model"
 	"os"
 	"path/filepath"
@@ -16,6 +17,14 @@ type Options struct {
 	Root, WorkspaceFile string
 	RootExplicit        bool
 	Environment         []string
+}
+
+// DiscoverGraph validates both the registration files and their workspace-wide dependencies.
+func DiscoverGraph(ctx context.Context, opts Options) (model.Workspace, *graph.Graph) {
+	w := Discover(ctx, opts)
+	g, diagnostics := graph.Build(w.Services())
+	w.Diagnostics = append(w.Diagnostics, diagnostics...)
+	return w, g
 }
 
 func Discover(ctx context.Context, opts Options) model.Workspace {
@@ -71,6 +80,7 @@ func Discover(ctx context.Context, opts Options) model.Workspace {
 	}
 	w.Root = root
 	if wf != "" {
+		w.WorkspaceFile = wf
 		w.InputFiles = append(w.InputFiles, wf)
 	}
 	w.Version = cfg.Version

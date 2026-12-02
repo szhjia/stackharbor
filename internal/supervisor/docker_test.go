@@ -33,7 +33,12 @@ func TestDockerDependenciesAndAllActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(calls)
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if !strings.Contains(line, " ps ") {
+			lines = append(lines, line)
+		}
+	}
 	if len(lines) != 2 || !strings.HasSuffix(lines[0], " db") || !strings.HasSuffix(lines[1], " redis") || f.starts[native.ID] != 1 {
 		t.Fatal(string(raw), f.starts)
 	}

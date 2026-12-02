@@ -93,7 +93,13 @@ func (s *Session) DockerAction(ctx context.Context, action string, names []strin
 		if scopeErr != nil {
 			return scopeErr
 		}
-		if err := s.Stop(ctx, active); err != nil {
+	}
+	return s.applyLegacyDockerAction(ctx, action, names, active)
+}
+
+func (s *Session) applyLegacyDockerAction(ctx context.Context, action string, names []string, active []model.ServiceID) error {
+	if action != "start" {
+		if err := s.stopTargets(ctx, active); err != nil {
 			return err
 		}
 	}
@@ -108,9 +114,9 @@ func (s *Session) DockerAction(ctx context.Context, action string, names []strin
 			return err
 		}
 	}
-	rows, err := s.docker.Observe(ctx)
+	observation := s.observeLegacyDocker(ctx)
 	s.mu.Lock()
-	s.dockerRows, s.dockerError = rows, err
+	s.rememberLegacyDockerLocked(observation)
 	s.event("", "docker", "Docker "+action+": "+fmt.Sprint(names))
 	s.mu.Unlock()
 	return nil
@@ -138,24 +144,22 @@ func (s *Session) AllAction(ctx context.Context, action string) error {
 	if action == "start" {
 		return s.Start(ctx, ids)
 	}
-	if err = s.Stop(ctx, active); err != nil {
+	return s.applyAllStop(ctx, action, active, order)
+}
+
+func (s *Session) applyAllStop(ctx context.Context, action string, active []model.ServiceID, order []string) error {
+	if err := s.stopTargets(ctx, active); err != nil {
 		return err
 	}
-	if s.workspace.Version == 2 {
-		if action == "restart" {
-			return s.Start(ctx, active)
-		}
-		return nil
-	}
 	for i := len(order) - 1; i >= 0; i-- {
-		if err = s.docker.Action(ctx, "stop", []string{order[i]}); err != nil {
+		if err := s.docker.Action(ctx, "stop", []string{order[i]}); err != nil {
 			return err
 		}
 	}
 	if len(order) > 0 {
-		rows, observeErr := s.docker.Observe(ctx)
+		observation := s.observeLegacyDocker(ctx)
 		s.mu.Lock()
-		s.dockerRows, s.dockerError = rows, observeErr
+		s.rememberLegacyDockerLocked(observation)
 		s.event("", "docker", "Docker stop: "+fmt.Sprint(order))
 		s.mu.Unlock()
 	}
@@ -174,7 +178,11 @@ func (s *Session) allActionScopeLocked(action string) (ids, active, relevant []m
 			continue
 		}
 		e := s.entries[spec.ID]
-		if action == "restart" && s.workspace.Version == 2 && e.handle == nil && e.state != "waiting" && e.state != "starting" && !(spec.Resource != nil && (e.state == "available" || e.resourceRunning)) {
+		active := e.handle != nil || e.state == "waiting" || e.state == "starting" ||
+			spec.Resource != nil && (e.state == "available" || e.resourceRunning)
+		// In mixed workspaces, v2 nodes restart only when active; v1 global
+		// restart continues to launch all selected legacy services.
+		if action == "restart" && (spec.Version == 2 || spec.Resource != nil) && !active {
 			continue
 		}
 		ids = append(ids, spec.ID)
@@ -191,7 +199,7 @@ func (s *Session) allActionScopeLocked(action string) (ids, active, relevant []m
 	}
 	active = append(active, s.affectedLocked(ids)...)
 	relevant = append(append([]model.ServiceID{}, ids...), s.graph.Dependents(ids)...)
-	if s.workspace.Version != 2 && len(s.resources) == 0 {
+	if len(dockerOrder) > 0 {
 		var consumers, potential []model.ServiceID
 		consumers, potential, err = s.legacyDockerScopeLocked(dockerOrder, "stop")
 		if err != nil {

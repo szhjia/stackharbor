@@ -13,6 +13,7 @@ import (
 type PlanState struct {
 	Fingerprint string
 	Affected    []string
+	Stop        *StopScope
 	Warnings    []string
 	Data        any
 }
@@ -58,6 +59,7 @@ type Coordinator struct {
 	identity           Identity
 	backend            Backend
 	opts               Options
+	configRevision     uint64
 	plans              map[string]storedPlan
 	records            map[string]*operationRecord
 	queue              []string
@@ -108,6 +110,9 @@ func copyPlan(p Plan) Plan {
 	p.Targets = append([]string{}, p.Targets...)
 	p.Affected = append([]string{}, p.Affected...)
 	p.Warnings = append([]string{}, p.Warnings...)
+	if p.Stop != nil {
+		p.Stop = &StopScope{Nodes: append([]string{}, p.Stop.Nodes...), Containers: append([]string{}, p.Stop.Containers...)}
+	}
 	return p
 }
 func copyOperation(o Operation) Operation {

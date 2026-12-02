@@ -32,15 +32,8 @@ func (g *Gateway) impact(ctx context.Context, p control.Plan) (inventory.Impact,
 	if err != nil {
 		return inventory.Impact{}, err
 	}
-	impact := inventory.SharedImpact(inv, p.SessionID, p.Action, p.Affected)
-	if len(impact.Blockers) > 0 {
-		var blockers []string
-		for _, b := range impact.Blockers {
-			blockers = append(blockers, fmt.Sprintf("%s (%s), stop nodes %s", b.Root, b.WorkspaceID, strings.Join(b.NodeIDs, ", ")))
-		}
-		return impact, apiError("shared_resource_conflict", "shared resource has active consumers; stop them then replan: "+strings.Join(blockers, "; "))
-	}
-	return impact, nil
+	impact := inventory.PlanImpact(inv, p)
+	return impact, impact.Conflict()
 }
 func (g *Gateway) retain(p control.Plan, info supervisor.SessionInfo) error {
 	g.mu.Lock()
@@ -63,21 +56,13 @@ func (g *Gateway) retained(session, plan string) (retainedPlan, bool) {
 	return p, ok
 }
 func (g *Gateway) completion(session, id string) (control.Operation, error) {
-	g.mu.Lock()
-	g.pruneCloses(time.Now())
-	record, ok := g.closes[session+"/"+id]
-	g.mu.Unlock()
-	if !ok {
-		return control.Operation{}, apiError("unavailable", "operation outcome is unknown; session is unavailable")
+	cache, err := resolveNamespacePath(g.options.Namespace, false)
+	if err == nil {
+		if op, err := sessionhost.ReadSessionOperationCompletion(cache, session, id); err == nil {
+			return op, nil
+		}
 	}
-	op, err := sessionhost.ReadOperationCompletion(record.Info.CacheDir, record.Info.Root, id)
-	if err != nil {
-		return control.Operation{}, err
-	}
-	if op.SessionID != session {
-		return control.Operation{}, apiError("identity_conflict", "completion session mismatch")
-	}
-	return op, nil
+	return control.Operation{}, apiError("unavailable", "operation outcome is unknown; session is unavailable")
 }
 func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/")
@@ -223,11 +208,8 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 				g.plans[sid+"/"+submit.PlanID] = p
 				g.mu.Unlock()
 			}
-			if err == nil && op.Action == "close" {
-				g.mu.Lock()
-				g.pruneCloses(time.Now())
-				g.closes[sid+"/"+op.ID] = retainedClose{Info: info, At: op.UpdatedAt, OperationID: op.ID}
-				g.mu.Unlock()
+			if sessionapi.SubmitOutcomeUnknown(err) {
+				err = apiError("outcome_unknown", "Request outcome unknown. The action may already be executing. Inspect Operations before any new action.")
 			}
 		}
 	default:

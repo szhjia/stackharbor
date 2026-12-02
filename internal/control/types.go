@@ -22,25 +22,26 @@ type Snapshot struct {
 }
 
 type Node struct {
-	Version          int      `json:"version,omitempty"`
-	AllActions       *bool    `json:"all_actions,omitempty"`
-	ObservedState    string   `json:"observed_state,omitempty"`
-	ObservedReason   string   `json:"observed_reason,omitempty"`
-	ReadinessChecked bool     `json:"readiness_checked,omitempty"`
-	DependsOn        []string `json:"depends_on"`
-	ID               string   `json:"id"`
-	ProjectID        string   `json:"project_id"`
-	Name             string   `json:"name"`
-	Kind             string   `json:"kind"`
-	State            string   `json:"state"`
-	Reason           string   `json:"reason"`
-	Ownership        string   `json:"ownership"`
-	AllowedActions   []string `json:"allowed_actions"`
-	ResourceRefs     []string `json:"resource_refs"`
-	Metric           Metric   `json:"metric"`
-	MetricSource     string   `json:"metric_source,omitempty"`
-	MetricError      string   `json:"metric_error,omitempty"`
-	Ports            []Port   `json:"ports"`
+	Version                int      `json:"version,omitempty"`
+	AllActions             *bool    `json:"all_actions,omitempty"`
+	ObservedState          string   `json:"observed_state,omitempty"`
+	ObservedReason         string   `json:"observed_reason,omitempty"`
+	ReadinessChecked       bool     `json:"readiness_checked,omitempty"`
+	DependsOn              []string `json:"depends_on"`
+	ID                     string   `json:"id"`
+	ProjectID              string   `json:"project_id"`
+	Name                   string   `json:"name"`
+	Kind                   string   `json:"kind"`
+	State                  string   `json:"state"`
+	Reason                 string   `json:"reason"`
+	Ownership              string   `json:"ownership"`
+	AllowedActions         []string `json:"allowed_actions"`
+	ResourceRefs           []string `json:"resource_refs"`
+	DependencyResourceRefs []string `json:"dependency_resource_refs,omitempty"`
+	Metric                 Metric   `json:"metric"`
+	MetricSource           string   `json:"metric_source,omitempty"`
+	MetricError            string   `json:"metric_error,omitempty"`
+	Ports                  []Port   `json:"ports"`
 }
 
 type Metric struct {
@@ -61,6 +62,7 @@ type Process struct {
 }
 
 type Container struct {
+	LegacyDependency   bool                `json:"legacy_dependency,omitempty"`
 	EndpointIdentity   string              `json:"endpoint_identity"`
 	ID                 string              `json:"id"`
 	ResourceRef        string              `json:"resource_ref"`
@@ -104,14 +106,22 @@ type PlanRequest struct {
 }
 
 type Plan struct {
-	ID          string    `json:"id"`
-	SessionID   string    `json:"session_id"`
-	Action      string    `json:"action"`
-	Targets     []string  `json:"targets"`
-	Affected    []string  `json:"affected"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	Fingerprint string    `json:"fingerprint"`
-	Warnings    []string  `json:"warnings"`
+	ID          string     `json:"id"`
+	SessionID   string     `json:"session_id"`
+	Action      string     `json:"action"`
+	Targets     []string   `json:"targets"`
+	Affected    []string   `json:"affected"`
+	Stop        *StopScope `json:"stop_scope,omitempty"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	Fingerprint string     `json:"fingerprint"`
+	Warnings    []string   `json:"warnings"`
+}
+
+// StopScope identifies the disruptive part of a plan. Affected can also include
+// unchanged prerequisites. A nil scope denotes a host without this evidence.
+type StopScope struct {
+	Nodes      []string `json:"nodes"`
+	Containers []string `json:"containers"`
 }
 
 type SubmitRequest struct {

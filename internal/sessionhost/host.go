@@ -10,6 +10,7 @@ import (
 
 	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/docker"
+	"github.com/szhjia/stackharbor/internal/inventory"
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/observe"
 	"github.com/szhjia/stackharbor/internal/process"
@@ -39,6 +40,7 @@ func New(ctx context.Context, w model.Workspace) (*Host, error) {
 
 type Options struct {
 	ObservationCache    *docker.ObservationCache
+	TaskWrites          supervisor.TaskWriteJournal
 	BeforeSubmit        func(control.PlanRequest) error
 	AfterClose          func(control.Operation)
 	OnRequest           func(*http.Request) (func(), error)
@@ -72,7 +74,7 @@ func NewWithOptions(ctx context.Context, w model.Workspace, options Options) (*H
 	if r == nil {
 		r = runner.NewLocal(reader)
 	}
-	session, err := supervisor.NewWithOptions(w, r, ports, observe.NewSampler(metrics), supervisor.SessionOptions{Namespace: options.Namespace, Managed: options.Managed, ExternalObservation: options.ExternalObservation, Environment: options.Environment, ObservationCache: options.ObservationCache})
+	session, err := supervisor.NewWithOptions(w, r, ports, observe.NewSampler(metrics), supervisor.SessionOptions{Namespace: options.Namespace, Managed: options.Managed, ExternalObservation: options.ExternalObservation, Environment: options.Environment, ObservationCache: options.ObservationCache, TaskWrites: options.TaskWrites})
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +83,14 @@ func NewWithOptions(ctx context.Context, w model.Workspace, options Options) (*H
 	h := &Host{session: session, done: make(chan struct{}), ready: make(chan struct{}), writeRecord: func(ctx context.Context, cache string, op control.Operation) error {
 		return writeBoundCompletion(ctx, cache, info.WorkspaceID, op)
 	}}
-	h.backend = supervisor.NewControlBackend(session, identity)
+	collector := inventory.New(inventory.ProductionSource{Namespace: info.CacheDir}, inventory.Options{})
+	h.backend = supervisor.NewControlBackendWithImpact(session, identity, func(ctx context.Context, plan control.Plan) error {
+		inv, err := collector.Collect(ctx)
+		if err != nil {
+			return err
+		}
+		return inventory.PlanImpact(inv, plan).Conflict()
+	})
 	h.finalizeBackend = h.backend.Finalize
 	h.coordinator = control.New(identity, h.backend, control.Options{BeforeSubmit: options.BeforeSubmit, FinalizeClose: h.finalize, CommitClose: h.commitClose, OnClosed: func(op control.Operation) {
 		if options.AfterClose != nil {

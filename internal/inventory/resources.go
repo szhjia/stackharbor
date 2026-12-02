@@ -1,7 +1,6 @@
 package inventory
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"github.com/szhjia/stackharbor/internal/control"
 	"sort"
@@ -101,7 +100,7 @@ func projectResources(sessions []Session) []Resource {
 		}
 		for _, c := range s.Snapshot.Containers {
 			known := c.ID != "" && c.EndpointIdentity != ""
-			key := fmt.Sprintf("container:%x", sha256.Sum256([]byte(c.EndpointIdentity+"\x00"+c.ID)))
+			key := control.ContainerResourceID(c.EndpointIdentity, c.ID)
 			add(c.ResourceRef, Resource{ID: key, Kind: "container", IdentityKnown: known, ContainerID: c.ID, EndpointIdentity: c.EndpointIdentity, Metric: c.Metric})
 		}
 	}
@@ -153,6 +152,7 @@ func projectTotals(resources []Resource) Totals {
 func resourceReference(s Session, local string) Reference {
 	ref := Reference{SessionID: s.Identity.SessionID, WorkspaceID: s.Identity.WorkspaceID, NodeIDs: []string{}, Nodes: []NodeReference{}}
 	owners := map[string]bool{}
+	directConsumers := map[string]bool{}
 	nodes := map[string]control.Node{}
 	for _, node := range s.Snapshot.Nodes {
 		nodes[node.ID] = node
@@ -161,10 +161,15 @@ func resourceReference(s Session, local string) Reference {
 				owners[node.ID] = true
 			}
 		}
+		for _, resource := range node.DependencyResourceRefs {
+			if resource == local {
+				directConsumers[node.ID] = true
+			}
+		}
 	}
 	var consumes func(string, map[string]bool) bool
 	consumes = func(id string, seen map[string]bool) bool {
-		if owners[id] {
+		if owners[id] || directConsumers[id] {
 			return true
 		}
 		if seen[id] {

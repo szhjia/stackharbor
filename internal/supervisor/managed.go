@@ -52,6 +52,10 @@ func (s *Session) OwnershipCounts() (processes, sessionResources int) {
 // base environment also refreshes legacy Docker and adopted-container managers;
 // without one, their previously frozen base environment remains authoritative.
 func (s *Session) ReloadEnvironment(w model.Workspace, environment ...[]string) error {
+	if !s.planMu.TryLock() {
+		return controlError("operation_conflict", "Wait for ongoing plan checks before reloading environment")
+	}
+	defer s.planMu.Unlock()
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 	s.mu.Lock()
@@ -82,7 +86,11 @@ func (s *Session) ReloadEnvironment(w model.Workspace, environment ...[]string) 
 	if len(environment) == 1 {
 		updates[s.docker] = append([]string{}, environment[0]...)
 	}
-	for _, row := range s.dockerRows {
+	legacyRows := s.dockerRows
+	if len(s.resources) > 0 {
+		legacyRows = s.legacyDockerRows
+	}
+	for _, row := range legacyRows {
 		if row.ID != "" {
 			protected[s.docker] = true
 		}

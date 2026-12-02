@@ -84,17 +84,18 @@ func (m *Manager) Binding(ctx context.Context, names []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return m.composeBinding(ctx, identity, names)
+	binding, _, err := m.composeBinding(ctx, identity, names)
+	return binding, err
 }
 
-func (m *Manager) composeBinding(ctx context.Context, identity Identity, names []string) (string, error) {
+func (m *Manager) composeBinding(ctx context.Context, identity Identity, names []string) (string, map[string][]string, error) {
 	raw, err := m.run(ctx, append(m.args(), "ps", "--all", "--format", "json", "--orphans=false", "--no-trunc")...)
 	if err != nil {
-		return "", fmt.Errorf("Docker container identity unavailable")
+		return "", nil, fmt.Errorf("Docker container identity unavailable")
 	}
 	rows, err := parsePS(raw)
 	if err != nil {
-		return "", fmt.Errorf("Docker container identity unavailable")
+		return "", nil, fmt.Errorf("Docker container identity unavailable")
 	}
 	selected := map[string]bool{}
 	for _, name := range names {
@@ -104,53 +105,66 @@ func (m *Manager) composeBinding(ctx context.Context, identity Identity, names [
 	for name := range selected {
 		bindings = append(bindings, "service:"+name)
 	}
+	instances := map[string][]string{}
 	for _, row := range rows {
 		if selected[row.Service] {
 			if row.ID == "" {
-				return "", fmt.Errorf("Docker container identity unavailable")
+				return "", nil, fmt.Errorf("Docker container identity unavailable")
 			}
 			bindings = append(bindings, row.Service+":"+row.ID)
+			instances[row.Service] = append(instances[row.Service], row.ID)
 		}
 	}
 	sort.Strings(bindings)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(bindings, "\x00")))), nil
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(bindings, "\x00")))), instances, nil
+}
+
+type ResourceEvidence struct {
+	Keys      []string
+	Binding   string
+	Endpoint  string
+	Instances map[string][]string
 }
 
 // PlanEvidence uses one fresh identity for the lock keys and the container binding.
 // Callers still collect evidence again after acquiring the resource locks.
-func (m *Manager) PlanEvidence(ctx context.Context, names []string) ([]string, string, error) {
+func (m *Manager) PlanEvidence(ctx context.Context, names []string) (ResourceEvidence, error) {
 	if !m.adopted {
 		if err := m.CheckResolved(ctx); err != nil {
-			return nil, "", &control.APIError{Code: "plan_conflict", Message: err.Error()}
+			return ResourceEvidence{}, &control.APIError{Code: "plan_conflict", Message: err.Error()}
 		}
 	}
 	identity, err := m.Identity(ctx)
 	if errors.Is(err, context.DeadlineExceeded) {
-		return nil, "", &control.APIError{Code: "identity_conflict", Message: "Docker identity check timed out; retry when Docker responds"}
+		return ResourceEvidence{}, &control.APIError{Code: "identity_conflict", Message: "Docker identity check timed out; retry when Docker responds"}
 	}
 	if err != nil {
-		return nil, "", &control.APIError{Code: "identity_conflict", Message: "Docker endpoint identity cannot be verified; no resource changes allowed"}
+		return ResourceEvidence{}, &control.APIError{Code: "identity_conflict", Message: "Docker endpoint identity cannot be verified; no resource changes allowed"}
 	}
 	keys, err := lockKeys(identity, names)
 	if err != nil {
-		return nil, "", &control.APIError{Code: "identity_conflict", Message: err.Error()}
+		return ResourceEvidence{}, &control.APIError{Code: "identity_conflict", Message: err.Error()}
 	}
-	var binding string
+	out := ResourceEvidence{Keys: keys, Endpoint: identity.Endpoint}
 	if m.adopted {
 		// Validate the whole pinned scope, even when this plan selects a subset.
 		rows, err := m.verifyAdoptedIdentity(ctx, identity, m.adoptedServices())
 		if err != nil {
-			return nil, "", &control.APIError{Code: "plan_conflict", Message: err.Error()}
+			return ResourceEvidence{}, &control.APIError{Code: "plan_conflict", Message: err.Error()}
 		}
-		binding, err = m.adoptedBinding(rows, names)
+		out.Binding, err = m.adoptedBinding(rows, names)
 		if err != nil {
-			return nil, "", &control.APIError{Code: "identity_conflict", Message: err.Error()}
+			return ResourceEvidence{}, &control.APIError{Code: "identity_conflict", Message: err.Error()}
+		}
+		out.Instances = make(map[string][]string, len(names))
+		for _, name := range names {
+			out.Instances[name] = []string{rows[name].ID}
 		}
 	} else {
-		binding, err = m.composeBinding(ctx, identity, names)
+		out.Binding, out.Instances, err = m.composeBinding(ctx, identity, names)
 		if err != nil {
-			return nil, "", &control.APIError{Code: "identity_conflict", Message: "Docker container identities cannot be verified; request a new plan"}
+			return ResourceEvidence{}, &control.APIError{Code: "identity_conflict", Message: "Docker container identities cannot be verified; request a new plan"}
 		}
 	}
-	return keys, binding, nil
+	return out, nil
 }

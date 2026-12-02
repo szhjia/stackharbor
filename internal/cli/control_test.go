@@ -47,6 +47,10 @@ func controlHost(t *testing.T, ready bool) *sessionhost.Host {
 }
 func controlHostWithListener(t *testing.T, ready, listen bool) *sessionhost.Host {
 	t.Helper()
+	return controlHostWithOptions(t, ready, listen, sessionhost.Options{})
+}
+func controlHostWithOptions(t *testing.T, ready, listen bool, options sessionhost.Options) *sessionhost.Host {
+	t.Helper()
 	t.Setenv("STACKHARBOR_CACHE_DIR", filepath.Join(t.TempDir(), "cache"))
 	root := t.TempDir()
 	n := model.Service{ID: "app/web", ProjectID: "app", Cwd: root, Command: []string{os.Args[0], "-test.run=^TestCLIProcessFixture$"}, Env: map[string]string{"SH_CLI_FIXTURE": "1"}, Stop: model.StopPolicy{TimeoutSeconds: 1}}
@@ -57,7 +61,7 @@ func controlHostWithListener(t *testing.T, ready, listen bool) *sessionhost.Host
 	if listen {
 		n.Env["SH_CLI_PORT"] = strconv.Itoa(n.Ports[0].Number)
 	}
-	h, err := sessionhost.New(context.Background(), model.Workspace{Root: root, Projects: []model.Project{{ID: "app", Services: []model.Service{n}}}})
+	h, err := sessionhost.NewWithOptions(context.Background(), model.Workspace{Root: root, Projects: []model.Project{{ID: "app", Services: []model.Service{n}}}}, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +210,20 @@ func TestTimeoutReportsOperationID(t *testing.T) {
 		t.Fatalf("query code=%d err=%s", code, err)
 	}
 }
+
+func TestLegacySubmitTimeoutReportsUnknownOutcome(t *testing.T) {
+	h := controlHostWithOptions(t, false, false, sessionhost.Options{
+		BeforeSubmit: func(control.PlanRequest) error {
+			// Send the same status and error envelope as the older v1 host's timeout handler.
+			return &control.APIError{Code: "unavailable", Message: "request timed out"}
+		},
+	})
+	code, out, errs := controlRun(t, h, "start", "--target", "app/web", "--yes")
+	if code != 3 || !strings.Contains(errs, "Do not reexecute without querying operations") {
+		t.Fatalf("code=%d out=%s err=%s", code, out, errs)
+	}
+}
+
 func TestReleaseDoesNotStartService(t *testing.T) {
 	h := controlHost(t, false)
 	if code, out, err := controlRun(t, h, "release", "--target", "app/web", "--port", strconv.Itoa(h.Controller().Snapshot().Services[0].Spec.Ports[0].Number), "--yes"); code != 0 {

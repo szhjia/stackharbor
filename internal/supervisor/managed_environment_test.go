@@ -2,12 +2,15 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/docker"
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/runner"
@@ -150,5 +153,127 @@ func TestReloadEnvironmentRefusesOwnedTargetChangeAtomically(t *testing.T) {
 	assertDockerEnvironmentCalls(t, s, calls, "one|old|unix:///same.sock")
 	if !strings.Contains(strings.Join(previous, "\n"), "MARKER=old") {
 		t.Fatal("caller environment was mutated")
+	}
+}
+
+func TestReloadEnvironmentProtectsLegacyDockerIdentityInMixedWorkspace(t *testing.T) {
+	s, w, _, next, calls := reloadDockerFixture(t)
+	delete(s.resources, "resource/adopted")
+	s.legacyDockerRows = []model.DockerSnapshot{{ID: "legacy-db", EndpointIdentity: "endpoint", Service: "db", State: "running"}}
+	unsafe := append([]string{}, next...)
+	unsafe[len(unsafe)-1] = "DOCKER_HOST=unix:///other.sock"
+	if err := s.ReloadEnvironment(w, unsafe); err == nil || !strings.Contains(err.Error(), "DOCKER_HOST") {
+		t.Fatalf("live legacy Docker identity did not protect its endpoint: %v", err)
+	}
+	if _, err := s.docker.Identity(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(calls)
+	if err != nil || string(raw) != "one|old|unix:///same.sock\n" {
+		t.Fatalf("rejected reload changed legacy Docker environment: calls=%q err=%v", raw, err)
+	}
+}
+
+func TestReloadEnvironmentRefusesWhileDockerPlanCollectsEvidence(t *testing.T) {
+	root := t.TempDir()
+	entered := filepath.Join(root, "entered")
+	released := filepath.Join(root, "released")
+	calls := filepath.Join(root, "calls")
+	environment := func(marker string) []string {
+		return []string{
+			"PATH=" + root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"PLAN_MARKER=" + marker,
+			"PLAN_ENTERED=" + entered,
+			"PLAN_RELEASED=" + released,
+			"PLAN_CALLS=" + calls,
+		}
+	}
+	script := `#!/bin/sh
+case "$1" in
+  info)
+    printf '%s\n' "$PLAN_MARKER" >> "$PLAN_CALLS"
+    if [ "$PLAN_MARKER" = old ]; then
+      : > "$PLAN_ENTERED"
+      while [ ! -f "$PLAN_RELEASED" ]; do sleep 0.01; done
+    fi
+    printf '"fixture-daemon"'
+    exit;;
+esac
+printf '%s\n' "$PLAN_MARKER" >> "$PLAN_CALLS"
+case "$*" in
+  *' config '*) printf '{"name":"fixture-project"}';;
+  *' ps '*) printf '[]';;
+  *) exit 1;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(root, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "compose.yaml"), []byte("services:\n  db: {image: postgres}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	node := service("app/api")
+	node.DockerDependsOn = []string{"db"}
+	w := model.Workspace{Root: root, Version: 1, Projects: []model.Project{{ID: "app", Services: []model.Service{node}}}}
+	s, err := NewWithOptions(w, &fakeRunner{}, &countingPorts{}, nil, SessionOptions{Namespace: t.TempDir(), ExternalObservation: true, Environment: environment("old")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	identity := control.Identity{SessionID: s.SessionInfo().SessionID}
+	c := control.New(identity, NewControlBackend(s, identity), control.Options{})
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	req := control.PlanRequest{Action: "start", Targets: []string{string(node.ID)}}
+	type result struct {
+		plan control.Plan
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		plan, err := c.Plan(ctx, req)
+		done <- result{plan, err}
+	}()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		select {
+		case res := <-done:
+			t.Fatal("plan completed before it reached Docker evidence", res.err)
+		case <-ctx.Done():
+			t.Fatal("plan did not reach Docker evidence", ctx.Err())
+		case <-tick.C:
+		}
+	}
+	reload := func() error {
+		return c.Reconfigure(func() error { return s.ReloadEnvironment(w, environment("new")) })
+	}
+	var api *control.APIError
+	if err := reload(); !errors.As(err, &api) || api.Code != "operation_conflict" {
+		t.Fatalf("reload during Docker evidence = %v", err)
+	}
+	if err := os.WriteFile(released, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := <-done
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	if err := reload(); err != nil {
+		t.Fatalf("reload after Docker evidence = %v", err)
+	}
+	if _, err := c.Submit(ctx, control.SubmitRequest{PlanID: first.plan.ID, IdempotencyKey: control.NewIdempotencyKey(first.plan.ID)}); !errors.As(err, &api) || api.Code != "plan_expired" {
+		t.Fatalf("submit pre-reload plan = %v", err)
+	}
+	if _, err := c.Plan(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(calls)
+	if err != nil || string(raw) != "old\nold\nold\nnew\nnew\nnew\n" {
+		t.Fatalf("expected each plan to use one environment, got calls %q, err %v", raw, err)
 	}
 }

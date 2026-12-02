@@ -106,12 +106,13 @@ type Candidate struct {
 	NeedsInput          []string
 }
 type Workspace struct {
-	InputFiles  []string
-	Version     int
-	Root        string
-	Projects    []Project
-	Candidates  []Candidate
-	Diagnostics []Diagnostic
+	InputFiles    []string
+	Version       int
+	Root          string
+	WorkspaceFile string `json:"-"`
+	Projects      []Project
+	Candidates    []Candidate
+	Diagnostics   []Diagnostic
 }
 
 func (w Workspace) Services() []Service {

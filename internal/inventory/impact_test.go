@@ -38,3 +38,42 @@ func TestStoppingConsumerDoesNotClaimResourceMutation(t *testing.T) {
 		t.Fatalf("consumer stop does not stop its dependency: %+v", impact)
 	}
 }
+
+func TestPlanImpactUsesOnlyActualStops(t *testing.T) {
+	id := control.ContainerResourceID("endpoint", "container")
+	owner := Reference{SessionID: "self", Nodes: []NodeReference{{ID: "db", Role: "owner"}}}
+	consumer := Reference{SessionID: "other", Nodes: []NodeReference{{ID: "worker", Role: "consumer", Ownership: "session", State: "running"}}}
+	inv := Inventory{
+		Sessions:  []Session{{Identity: control.Identity{SessionID: "other"}, Available: true}},
+		Resources: []Resource{{ID: id, Kind: "container", IdentityKnown: true, References: []Reference{owner, consumer}}},
+	}
+	p := control.Plan{SessionID: "self", Action: "restart", Affected: []string{"db", "api"}, Stop: &control.StopScope{Nodes: []string{"api"}}}
+	if impact := PlanImpact(inv, p); len(impact.Blockers) != 0 || len(impact.Resources) != 1 {
+		t.Fatalf("prerequisite should be shown but must not block: %+v", impact)
+	}
+	p.Stop.Containers = []string{id}
+	// Fresh plan evidence can identify the container even when the stopping
+	// workspace's periodic observation has not published it.
+	inv.Resources[0].References = []Reference{consumer}
+	if impact := PlanImpact(inv, p); len(impact.Blockers) != 1 || len(impact.Resources) != 1 {
+		t.Fatalf("physical stop should be blocked: %+v", impact)
+	}
+}
+
+func TestLegacyDockerEdgesAreConsumerReferences(t *testing.T) {
+	id := control.Identity{SessionID: "other"}
+	snapshot := control.Snapshot{
+		Identity: id,
+		Nodes: []control.Node{
+			{ID: "worker", Ownership: "session", State: "running", DependencyResourceRefs: []string{"db-ref"}},
+			{ID: "web", Ownership: "session", State: "running", DependsOn: []string{"worker"}},
+		},
+		Containers: []control.Container{{ID: "container", EndpointIdentity: "endpoint", ResourceRef: "db-ref"}},
+	}
+	inv := Project(Inventory{Sessions: []Session{{Identity: id, Available: true, Snapshot: &snapshot}}})
+	p := control.Plan{SessionID: "self", Action: "all-stop", Stop: &control.StopScope{Containers: []string{control.ContainerResourceID("endpoint", "container")}}}
+	if got := PlanImpact(inv, p); len(got.Blockers) != 1 || len(got.Blockers[0].NodeIDs) != 2 ||
+		got.Blockers[0].NodeIDs[0] != "web" || got.Blockers[0].NodeIDs[1] != "worker" {
+		t.Fatalf("lost direct or transitive legacy consumer: %+v", got)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,18 @@ type Client struct {
 	http      *http.Client
 	transport *http.Transport
 	handshake Handshake
+}
+
+type missingReply struct{ error }
+
+func (e *missingReply) Unwrap() error { return e.error }
+
+// SubmitOutcomeUnknown reports that a submission has no authoritative reply.
+// An explicit rejection from the session is distinct from a lost response.
+func SubmitOutcomeUnknown(err error) bool {
+	var missing *missingReply
+	var api *control.APIError
+	return errors.As(err, &missing) || errors.As(err, &api) && api.Code == "outcome_unknown"
 }
 
 func Connect(ctx context.Context, info supervisor.SessionInfo) (*Client, error) {
@@ -97,7 +110,12 @@ func (c *Client) request(ctx context.Context, method, path string, input, output
 	}
 	response, err := c.raw(ctx, method, path, body)
 	if err != nil {
-		return unavailable(err)
+		err = unavailable(err)
+		var api *control.APIError
+		if errors.As(err, &api) && api.Code != "unavailable" {
+			return err
+		}
+		return &missingReply{err}
 	}
 	defer response.Body.Close()
 	var envelope struct {
@@ -106,17 +124,22 @@ func (c *Client) request(ctx context.Context, method, path string, input, output
 	}
 	decoder := json.NewDecoder(io.LimitReader(response.Body, 8*1024*1024))
 	if err = decoder.Decode(&envelope); err != nil {
-		return unavailable(err)
+		return &missingReply{unavailable(err)}
 	}
 	if envelope.Error != nil {
+		// Older v1 hosts could time out this response while still queuing the operation.
+		if method == http.MethodPost && path == "/v1/operations" && response.StatusCode == http.StatusServiceUnavailable &&
+			envelope.Error.Code == "unavailable" && envelope.Error.Message == "request timed out" {
+			return &missingReply{envelope.Error}
+		}
 		return envelope.Error
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &control.APIError{Code: "unavailable", Message: "unexpected session HTTP response"}
+		return &missingReply{&control.APIError{Code: "unavailable", Message: "unexpected session HTTP response"}}
 	}
 	if output != nil {
 		if err = json.Unmarshal(envelope.Data, output); err != nil {
-			return unavailable(err)
+			return &missingReply{unavailable(err)}
 		}
 	}
 	return nil
@@ -130,7 +153,13 @@ func (c *Client) Plan(ctx context.Context, req control.PlanRequest) (v control.P
 	return
 }
 func (c *Client) Submit(ctx context.Context, req control.SubmitRequest) (v control.Operation, err error) {
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	err = c.request(ctx, "POST", "/v1/operations", req, &v)
+	if err == nil && (v.ID == "" || v.SessionID != c.handshake.SessionID) {
+		err = &missingReply{&control.APIError{Code: "unavailable", Message: "invalid operation acknowledgement"}}
+	}
 	return
 }
 func (c *Client) Operation(ctx context.Context, id string) (v control.Operation, err error) {

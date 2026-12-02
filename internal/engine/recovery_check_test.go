@@ -76,16 +76,36 @@ func TestRecoveryActivityIdentifiesUnrecordedProcessesAndOccupiedPorts(t *testin
 	}
 }
 
+func TestLegacyDirtyWorkspaceMayHaveRunAnUnrecordedDependencyTask(t *testing.T) {
+	s, root, _, key := interruptedMutation(t, false)
+	entry := s.state.entries[key]
+	entry.MutationAction = "all-start"
+	entry.MutationTargets = nil
+	entry.RecoveryScope = &recoveryScope{BootID: "previous", Directories: []string{root}, Tasks: []string{"demo/task/prepare"}}
+	if err := s.state.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := readState(s.state.directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := recoveryPrerequisites(context.Background(), *restored.entries[key], "current", recoveryReader{})
+	if want := []RecoveryFinding{{Code: "task_unverified"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("legacy interrupted global start recovery = %+v, want %+v", got, want)
+	}
+}
+
 func TestRecoveryWriteFailureKeepsJournalBlocked(t *testing.T) {
 	s, _, _, key := interruptedMutation(t, true)
 	entry := s.state.entries[key]
+	entry.UnverifiedTasks = map[model.ServiceID]string{"demo/task/prepare": "attempt"}
 	s.state.directory = filepath.Join(s.state.directory, "unavailable")
 	s.recoveryChecks = map[string]RecoveryCheck{key: {State: "checking"}}
 	s.finishRecoveryCheck(recoveryCandidate{key: key, entry: entry}, nil)
 	if check := s.recoveryChecks[key]; check.State != "blocked" || len(check.Findings) != 1 || check.Findings[0].Code != "journal_write_failed" {
 		t.Fatalf("did not report a blocked write: %+v", check)
 	}
-	if s.state.entries[key] != entry || !entry.RecoveryRequired || len(entry.Attempts) != 1 {
+	if s.state.entries[key] != entry || !entry.RecoveryRequired || len(entry.Attempts) != 1 || len(entry.UnverifiedTasks) != 1 {
 		t.Fatalf("failed persistence cleared recovery: %+v", s.state.entries[key])
 	}
 }

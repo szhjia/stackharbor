@@ -16,6 +16,7 @@ func (c *Coordinator) Reconfigure(change func() error) error {
 	if err := change(); err != nil {
 		return err
 	}
+	c.configRevision++
 	c.plans = map[string]storedPlan{}
 	return nil
 }

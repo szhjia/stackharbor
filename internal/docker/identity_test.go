@@ -42,13 +42,13 @@ func TestPlanEvidenceRejectsIdentityFromAnExpiredProbe(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	keys, binding, err := manager.PlanEvidence(ctx, []string{"db"})
+	evidence, err := manager.PlanEvidence(ctx, []string{"db"})
 	var api *control.APIError
 	if !errors.As(err, &api) || api.Code != "identity_conflict" || !strings.Contains(api.Message, "timed out") {
 		t.Fatalf("want an identity timeout, got %v", err)
 	}
-	if len(keys) != 0 || binding != "" {
-		t.Fatalf("expired identity authorized a plan: %v %q", keys, binding)
+	if len(evidence.Keys) != 0 || evidence.Binding != "" || len(evidence.Instances) != 0 {
+		t.Fatalf("expired identity authorized a plan: %+v", evidence)
 	}
 }
 

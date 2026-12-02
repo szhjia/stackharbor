@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,47 @@ func TestComposeDiscoveryAndScopedControl(t *testing.T) {
 		t.Fatal("invalid name accepted")
 	}
 }
+
+func TestStartDependencyPreservesComposeReplicas(t *testing.T) {
+	runningID, stoppedID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, replicas string
+		want           []string
+		wantError      bool
+	}{
+		{name: "first start", want: []string{"up", "-d", "--no-deps", "--no-build", "--wait", "--wait-timeout", "60", "--no-recreate", "--remove-orphans=false", "db"}},
+		{name: "running replica", replicas: runningID + " running\n"},
+		{name: "stopped replica", replicas: runningID + " running\n\n" + stoppedID + " exited\n", want: []string{"container", "start", stoppedID}},
+		{name: "unknown instance count", replicas: "unexpected output", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{File: "compose.yaml", Project: "fixture", specs: []model.DockerSnapshot{{Service: "db"}}}
+			var mutation []string
+			m.run = func(_ context.Context, args ...string) ([]byte, error) {
+				switch {
+				case args[0] == "info":
+					return []byte(`"fixture-daemon"`), nil
+				case args[0] == "container":
+					mutation = args
+					return nil, nil
+				case args[5] == "ps":
+					if args[len(args)-1] != "db" || !strings.Contains(strings.Join(args, " "), `ne (.Label "com.docker.compose.oneoff") "True"`) {
+						t.Fatalf("unscoped replica probe: %q", args)
+					}
+					return []byte(tc.replicas), nil
+				default:
+					mutation = args[5:]
+					return nil, nil
+				}
+			}
+			err := m.StartDependency(t.Context(), "db")
+			if (err != nil) != tc.wantError || !reflect.DeepEqual(mutation, tc.want) {
+				t.Fatalf("Docker mutation = %q, %v; want %q (error: %t)", mutation, err, tc.want, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestPSFormatsAndUnknown(t *testing.T) {
 	for _, raw := range []string{`[{"Service":"db","Name":"local-db","State":"running","Health":"healthy"}]`, `{"Service":"db","Name":"local-db","State":"running","Health":"healthy"}`} {
 		rows, err := parsePS([]byte(raw))

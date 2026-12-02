@@ -1,11 +1,17 @@
 package control
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"github.com/szhjia/stackharbor/internal/model"
 	"sort"
 	"strings"
 )
+
+// ContainerResourceID is the shared inventory identity of a physical container.
+func ContainerResourceID(endpoint, id string) string {
+	return fmt.Sprintf("container:%x", sha256.Sum256([]byte(endpoint+"\x00"+id)))
+}
 
 // ProjectSnapshot projects an internal observation, never its configuration.
 // The session publisher assigns Revision and may replace ObservedAt with its
@@ -15,6 +21,13 @@ func ProjectSnapshot(identity Identity, snapshot model.Snapshot) Snapshot {
 	out := Snapshot{Identity: identity, ObservedAt: snapshot.ObservedAt.UTC(), Nodes: []Node{}, Processes: []Process{}, Containers: []Container{}, Diagnostics: []Diagnostic{}, ComposeConfigured: snapshot.DockerFile != ""}
 	redact := snapshotRedactor(snapshot)
 	processes := map[string]bool{}
+	legacyRefs := map[string][]string{}
+	containers := append(append([]model.DockerSnapshot{}, snapshot.Docker...), snapshot.LegacyDocker...)
+	for _, row := range containers {
+		if row.ID != "" && row.EndpointIdentity != "" {
+			legacyRefs[row.Service] = append(legacyRefs[row.Service], containerRef(row))
+		}
+	}
 	for _, service := range snapshot.Services {
 		spec := service.Spec
 		kind := spec.Kind
@@ -97,9 +110,14 @@ func ProjectSnapshot(identity Identity, snapshot model.Snapshot) Snapshot {
 				node.ResourceRefs = appendUnique(node.ResourceRefs, containerRef(container))
 			}
 		}
+		for _, name := range service.DockerDependencies {
+			for _, ref := range legacyRefs[name] {
+				node.DependencyResourceRefs = appendUnique(node.DependencyResourceRefs, ref)
+			}
+		}
 		out.Nodes = append(out.Nodes, node)
 	}
-	for _, container := range snapshot.Docker {
+	for index, container := range containers {
 		endpoints := []PublishedEndpoint{}
 		for _, endpoint := range container.PublishedEndpoints {
 			endpoints = append(endpoints, PublishedEndpoint{Host: endpoint.Host, Port: endpoint.Port})
@@ -108,7 +126,7 @@ func ProjectSnapshot(identity Identity, snapshot model.Snapshot) Snapshot {
 		if container.ID != "" {
 			ref = containerRef(container)
 		}
-		out.Containers = append(out.Containers, Container{EndpointIdentity: container.EndpointIdentity, ID: container.ID, ResourceRef: ref, ServiceID: container.Service, Name: redact(container.Name), Image: redact(container.Image), State: container.State, Health: container.Health, Reason: redact(container.Reason), PublishedEndpoints: endpoints, Metric: projectMetric(container.Metric), MetricError: redact(container.MetricError)})
+		out.Containers = append(out.Containers, Container{LegacyDependency: index >= len(snapshot.Docker), EndpointIdentity: container.EndpointIdentity, ID: container.ID, ResourceRef: ref, ServiceID: container.Service, Name: redact(container.Name), Image: redact(container.Image), State: container.State, Health: container.Health, Reason: redact(container.Reason), PublishedEndpoints: endpoints, Metric: projectMetric(container.Metric), MetricError: redact(container.MetricError)})
 	}
 	for _, d := range snapshot.Diagnostics {
 		out.Diagnostics = append(out.Diagnostics, Diagnostic{Severity: d.Severity, Code: d.Code, File: redact(d.File), Field: redact(d.Field), Message: redact(d.Message), Line: d.Line, Column: d.Column})
@@ -163,6 +181,9 @@ func nodeActions(service model.ServiceSnapshot, readOnly bool) []string {
 		default:
 			return withRelease([]string{"start"})
 		}
+	}
+	if service.State == "stopping" {
+		return withRelease([]string{"stop"})
 	}
 	actions := []string{"start", "restart"}
 	if len(service.Owned) > 0 || service.State == "waiting" || service.State == "starting" {

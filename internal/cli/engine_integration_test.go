@@ -174,6 +174,21 @@ func TestManagedCLIWorkspaceLifecycleAndDetachment(t *testing.T) {
 	if code, out, errs := managedCLIRun(t, "task", "run", "app/service/api", "--root", taskRoot, "--json"); code != 2 || !strings.Contains(errs, "not a registered task") {
 		t.Fatal("task command accepted a service", code, out, errs)
 	}
+	alternate := filepath.Join(taskRoot, "alternate.workspace.yaml")
+	profile := "version: 2\nroot: .\ndiscover: false\nregistrations: [stackharbor.yaml]\n"
+	if err = os.WriteFile(alternate, []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range [][]string{
+		{"task", "run", "app/task/inspect"},
+		{"start", "--target", "app/service/api", "--yes"},
+		{"--daemon", "--yes"},
+	} {
+		args := append(command, "--root", taskRoot, "--workspace", alternate, "--json")
+		if code, out, errs := managedCLIRun(t, args...); code != 2 || out != "" || !strings.Contains(errs, "different configuration file") {
+			t.Fatalf("command %q reused a session with a conflicting explicit profile: code=%d %s %s", command, code, out, errs)
+		}
+	}
 	if code, out, errs := managedCLIRun(t, "kill", "--root", taskRoot, "--yes"); code != 0 {
 		t.Fatal(code, out, errs)
 	}

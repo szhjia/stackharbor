@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/szhjia/stackharbor/internal/control"
-	"github.com/szhjia/stackharbor/internal/discovery"
 	"github.com/szhjia/stackharbor/internal/sessionapi"
 	"github.com/szhjia/stackharbor/internal/supervisor"
 	"github.com/szhjia/stackharbor/internal/web"
@@ -96,27 +95,7 @@ func (s *Server) workspaceAPI(namespace string, w http.ResponseWriter, r *http.R
 		s.queueRecovery(namespace, request.Root)
 		result = map[string]any{"workspaces": s.catalogue(namespace)}
 	case "/api/v1/workspaces":
-		// Resolve the same GUI toolchain for registration/Compose validation.
-		// No registered project command is started by adding a root.
-		environment, environmentErr := ShellEnvironment(r.Context(), request.Root)
-		if environmentErr != nil {
-			err = environmentErr
-			break
-		}
-		ws := discovery.Discover(r.Context(), discovery.Options{Root: request.Root, RootExplicit: true, WorkspaceFile: request.Workspace, Environment: environment})
-		if ws.Invalid() || len(ws.Services()) == 0 {
-			err = &control.APIError{Code: "invalid_request", Message: "Choose a workspace with valid StackHarbor registration"}
-			break
-		}
-		key := workspaceKey(namespace, request.Root)
-		s.mu.Lock()
-		s.state.mu.Lock()
-		if e := s.state.entries[key]; e == nil {
-			s.state.entries[key] = &workspaceState{Record: WorkspaceRecord{Root: request.Root, Namespace: namespace, Workspace: request.Workspace, State: "offline", UpdatedAt: time.Now().UTC()}, Attempts: map[string]attempt{}}
-		}
-		err = s.state.saveLocked()
-		s.state.mu.Unlock()
-		s.mu.Unlock()
+		err = s.addWorkspace(r.Context(), request)
 		if err == nil {
 			result = map[string]any{"workspaces": s.catalogue(namespace)}
 		}

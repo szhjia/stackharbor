@@ -97,7 +97,16 @@ func Listen(ctx context.Context, registration Registration, controller *control.
 	}
 	s := &Server{listener: listener, path: path, inode: inode, controller: controller, done: make(chan struct{}), handshake: Handshake{Identity: id, Root: info.Root, NamespaceID: info.NamespaceID, PID: info.PID, ProcessCreatedMillis: info.ProcessCreatedMillis}}
 	s.onRequest = registration.OnRequest
-	s.http = &http.Server{Handler: http.TimeoutHandler(http.HandlerFunc(s.serve), 10*time.Second, `{"error":{"code":"unavailable","message":"request timed out"}}`), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024}
+	serve := http.HandlerFunc(s.serve)
+	standard := http.TimeoutHandler(serve, 10*time.Second, `{"error":{"code":"unavailable","message":"request timed out"}}`)
+	submission := http.TimeoutHandler(serve, 10*time.Second, `{"error":{"code":"outcome_unknown","message":"submission timed out before acknowledgement"}}`)
+	s.http = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/operations" {
+			submission.ServeHTTP(w, r)
+			return
+		}
+		standard.ServeHTTP(w, r)
+	}), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024}
 	go func() { defer close(s.done); s.http.Serve(listener) }()
 	if err = registration.PublishEndpoint(supervisor.Endpoint{SocketPath: path, ProtocolVersion: ProtocolVersion, Capabilities: id.Capabilities}); err != nil {
 		s.Close(context.Background())

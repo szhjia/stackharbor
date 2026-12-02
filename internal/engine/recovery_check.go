@@ -21,11 +21,12 @@ import (
 // RecoveryScope records the actual managed configuration before any operation
 // can start. A later configuration or login environment cannot supply that proof.
 type recoveryScope struct {
-	BootID      string   `json:"boot_id"`
-	Directories []string `json:"directories"`
-	Ports       []int    `json:"ports,omitempty"`
-	Docker      bool     `json:"docker,omitempty"`
-	Tasks       []string `json:"tasks,omitempty"`
+	BootID            string   `json:"boot_id"`
+	Directories       []string `json:"directories"`
+	Ports             []int    `json:"ports,omitempty"`
+	Docker            bool     `json:"docker,omitempty"`
+	Tasks             []string `json:"tasks,omitempty"`
+	TaskWritesTracked bool     `json:"task_writes_tracked,omitempty"`
 }
 
 type RecoveryCheck struct {
@@ -40,7 +41,7 @@ type RecoveryFinding struct {
 }
 
 func captureRecoveryScope(w model.Workspace, bootID string) *recoveryScope {
-	scope := &recoveryScope{BootID: bootID, Directories: []string{w.Root}}
+	scope := &recoveryScope{BootID: bootID, Directories: []string{w.Root}, TaskWritesTracked: true}
 	for _, service := range w.Services() {
 		if service.Cwd != "" && !slices.Contains(scope.Directories, service.Cwd) {
 			scope.Directories = append(scope.Directories, service.Cwd)
@@ -200,6 +201,9 @@ func (s *Server) checkRecoveryBatch(batch []recoveryCandidate) {
 
 func recoveryPrerequisites(ctx context.Context, entry workspaceState, bootID string, reader process.Reader) []RecoveryFinding {
 	var findings []RecoveryFinding
+	if len(entry.UnverifiedTasks) > 0 {
+		findings = append(findings, RecoveryFinding{Code: "task_unverified"})
+	}
 	for _, item := range observeRecoveryProcesses(ctx, reader, entry.Attempts) {
 		switch item.State {
 		case "alive":
@@ -207,7 +211,7 @@ func recoveryPrerequisites(ctx context.Context, entry workspaceState, bootID str
 		case "unknown":
 			findings = append(findings, RecoveryFinding{Code: "process_identity_unknown", PID: item.Identity.PID})
 		}
-		if len(findings) != 0 {
+		if item.State == "alive" || item.State == "unknown" {
 			break
 		}
 	}
@@ -228,17 +232,24 @@ func recoveryPrerequisites(ctx context.Context, entry workspaceState, bootID str
 	if scope.Docker || strings.HasPrefix(entry.MutationAction, "docker-") {
 		findings = append(findings, RecoveryFinding{Code: "docker_unverified"})
 	}
-	for _, task := range scope.Tasks {
-		uncertain := slices.Contains(entry.MutationTargets, task)
-		for _, attempt := range entry.Attempts {
-			uncertain = uncertain || attempt.Service == task
-		}
-		if uncertain {
-			findings = append(findings, RecoveryFinding{Code: "task_unverified"})
-			break
-		}
+	if len(entry.UnverifiedTasks) == 0 && !scope.TaskWritesTracked && len(scope.Tasks) > 0 && legacyTaskEffectsUnverified(entry, scope.Tasks) {
+		findings = append(findings, RecoveryFinding{Code: "task_unverified"})
 	}
 	return findings
+}
+
+func legacyTaskEffectsUnverified(entry workspaceState, tasks []string) bool {
+	// Legacy records keep only the latest request and can omit transitive task
+	// effects. An interrupted mutation cannot prove none of those tasks ran.
+	if entry.Mutation {
+		return true
+	}
+	for _, attempt := range entry.Attempts {
+		if slices.Contains(tasks, attempt.Service) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) finishRecoveryCheck(candidate recoveryCandidate, findings []RecoveryFinding) {
@@ -271,6 +282,7 @@ func (s *Server) clearRecoveryLocked(key string) error {
 	}
 	next := *entry
 	next.Attempts = map[string]attempt{}
+	next.UnverifiedTasks = nil
 	next.Mutation = false
 	next.MutationAction = ""
 	next.MutationTargets = nil

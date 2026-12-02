@@ -9,6 +9,7 @@ import (
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/supervisor"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,13 +33,14 @@ type attempt struct {
 	Processes []model.ProcessIdentity `json:"processes"`
 }
 type workspaceState struct {
-	Mutation         bool               `json:"mutation"`
-	MutationAction   string             `json:"mutation_action,omitempty"`
-	MutationTargets  []string           `json:"mutation_targets,omitempty"`
-	Record           WorkspaceRecord    `json:"record"`
-	Attempts         map[string]attempt `json:"attempts"`
-	RecoveryRequired bool               `json:"recovery_required"`
-	RecoveryScope    *recoveryScope     `json:"recovery_scope,omitempty"`
+	Mutation         bool                       `json:"mutation"`
+	MutationAction   string                     `json:"mutation_action,omitempty"`
+	MutationTargets  []string                   `json:"mutation_targets,omitempty"`
+	Record           WorkspaceRecord            `json:"record"`
+	Attempts         map[string]attempt         `json:"attempts"`
+	UnverifiedTasks  map[model.ServiceID]string `json:"unverified_tasks,omitempty"`
+	RecoveryRequired bool                       `json:"recovery_required"`
+	RecoveryScope    *recoveryScope             `json:"recovery_scope,omitempty"`
 }
 type stateStore struct {
 	mu        sync.Mutex
@@ -91,12 +93,12 @@ func readState(dir string) (*stateStore, error) {
 		w.Record.Session = nil
 		w.Record.Recovery = nil
 		w.Record.State = "offline"
-		if len(w.Attempts) > 0 || w.Mutation {
+		if len(w.Attempts) > 0 || w.Mutation || len(w.UnverifiedTasks) > 0 {
 			w.RecoveryRequired = true
 		}
 		if w.RecoveryRequired {
 			w.Record.State = "recovery_required"
-			w.Record.Issues = []string{"Previous engine ended without confirmed process cleanup. Review recovery before starting."}
+			w.Record.Issues = []string{"Previous workspace activity needs recovery review before starting."}
 		}
 	}
 	return s, nil
@@ -177,11 +179,13 @@ func (j workspaceJournal) Closed(operation control.Operation) {
 	if w == nil {
 		return
 	}
-	if operation.State == "succeeded" && operation.Error == nil && len(w.Attempts) == 0 {
+	clean := operation.State == "succeeded" && operation.Error == nil && len(w.Attempts) == 0
+	if clean {
 		w.Mutation = false
 		w.MutationAction = ""
 		w.MutationTargets = nil
-	} else {
+	}
+	if !clean || len(w.UnverifiedTasks) > 0 {
 		w.RecoveryRequired = true
 		w.Record.State = "recovery_required"
 	}
@@ -189,6 +193,53 @@ func (j workspaceJournal) Closed(operation control.Operation) {
 		w.RecoveryRequired = true
 		w.Record.State = "recovery_required"
 	}
+}
+
+func (j workspaceJournal) BeginTaskWrite(id model.ServiceID) (func() error, error) {
+	j.store.mu.Lock()
+	defer j.store.mu.Unlock()
+	w := j.store.entries[j.key]
+	if w == nil || w.RecoveryRequired {
+		return nil, fmt.Errorf("workspace requires recovery")
+	}
+	next := maps.Clone(w.UnverifiedTasks)
+	if next == nil {
+		next = make(map[model.ServiceID]string)
+	}
+	_, pending := next[id]
+	token := rand.Text()
+	next[id] = token
+	if err := j.persistTaskWrites(w, next); err != nil {
+		return nil, err
+	}
+	if pending {
+		// A previous effect can belong to a different target selected by the
+		// environment. This operation's verify only covers the current run.
+		return nil, nil
+	}
+	return func() error { return j.confirmTaskWrite(id, token) }, nil
+}
+
+func (j workspaceJournal) confirmTaskWrite(id model.ServiceID, token string) error {
+	j.store.mu.Lock()
+	defer j.store.mu.Unlock()
+	w := j.store.entries[j.key]
+	if w == nil || w.UnverifiedTasks[id] != token {
+		return fmt.Errorf("task write intent changed")
+	}
+	next := maps.Clone(w.UnverifiedTasks)
+	delete(next, id)
+	return j.persistTaskWrites(w, next)
+}
+
+func (j workspaceJournal) persistTaskWrites(w *workspaceState, writes map[model.ServiceID]string) error {
+	previous := w.UnverifiedTasks
+	w.UnverifiedTasks = writes
+	if err := j.store.saveLocked(); err != nil {
+		w.UnverifiedTasks = previous
+		return err
+	}
+	return nil
 }
 
 func (j workspaceJournal) Intent(spec model.Service) (string, error) {

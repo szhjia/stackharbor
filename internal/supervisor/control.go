@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -19,16 +20,21 @@ import (
 // ControlBackend adapts a Session to the control protocol. Writes are serialized
 // by the Coordinator, not recursively by Session methods.
 type ControlBackend struct {
-	session  *Session
-	identity control.Identity
-	revision atomic.Uint64
+	session     *Session
+	identity    control.Identity
+	revision    atomic.Uint64
+	checkImpact func(context.Context, control.Plan) error
 }
 
 var _ control.Backend = (*ControlBackend)(nil)
 
 func NewControlBackend(session *Session, identity control.Identity) *ControlBackend {
+	return NewControlBackendWithImpact(session, identity, nil)
+}
+
+func NewControlBackendWithImpact(session *Session, identity control.Identity, check func(context.Context, control.Plan) error) *ControlBackend {
 	identity.Capabilities = append([]string{}, identity.Capabilities...)
-	return &ControlBackend{session: session, identity: identity}
+	return &ControlBackend{session: session, identity: identity, checkImpact: check}
 }
 func (b *ControlBackend) Snapshot(ctx context.Context) (control.Snapshot, error) {
 	if err := ctx.Err(); err != nil {
@@ -63,6 +69,8 @@ func controlError(code, message string) *control.APIError {
 type controlExecution struct {
 	ResourceKeys      []string
 	IDs               []model.ServiceID
+	Stopping          []model.ServiceID
+	LegacyOrder       []string
 	Conflicts         []model.PortConflict
 	Ports             []model.Port
 	LaunchFingerprint string
@@ -74,6 +82,12 @@ type controlRevision struct {
 }
 
 func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest) (control.PlanState, error) {
+	b.session.planMu.RLock()
+	defer b.session.planMu.RUnlock()
+	return b.planState(ctx, req)
+}
+
+func (b *ControlBackend) planState(ctx context.Context, req control.PlanRequest) (control.PlanState, error) {
 	if err := ctx.Err(); err != nil {
 		return control.PlanState{}, err
 	}
@@ -135,9 +149,10 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 	}
 	ids := []model.ServiceID{}
 	var globalActive, globalRelevant []model.ServiceID
+	var globalLegacyDocker []string
 	if global {
 		var scopeErr error
-		ids, globalActive, globalRelevant, _, scopeErr = s.allActionScopeLocked(action)
+		ids, globalActive, globalRelevant, globalLegacyDocker, scopeErr = s.allActionScopeLocked(action)
 		if scopeErr != nil {
 			s.mu.Unlock()
 			return control.PlanState{}, controlError("invalid_request", "Invalid Docker dependency targets")
@@ -182,8 +197,12 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 	}
 	relevant := append([]model.ServiceID{}, ids...)
 	affected := append([]model.ServiceID{}, ids...)
+	var stopping []model.ServiceID
 	if global {
 		affected, relevant = globalActive, globalRelevant
+		if action != "start" {
+			stopping = globalActive
+		}
 		if action == "start" || action == "restart" {
 			affected = s.graph.StartOrder(affected)
 		}
@@ -194,12 +213,20 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 			s.mu.Unlock()
 			return control.PlanState{}, controlError("invalid_request", "Invalid Docker dependency targets")
 		}
+		if action != "start" {
+			stopping, _, scopeErr = s.legacyDockerScopeLocked(req.Targets, "stop")
+			if scopeErr != nil {
+				s.mu.Unlock()
+				return control.PlanState{}, controlError("invalid_request", "Invalid Docker dependency targets")
+			}
+		}
 	} else if action == "start" {
 		relevant = s.graph.StartOrder(ids)
 		affected = append([]model.ServiceID{}, relevant...)
 	} else if action != "release" {
 		relevant = append(relevant, s.graph.Dependents(ids)...)
 		affected = append(affected, s.affectedLocked(ids)...)
+		stopping = affected
 		if action == "restart" {
 			relevant = append(relevant, s.graph.StartOrder(affected)...)
 			affected = s.graph.StartOrder(affected)
@@ -207,6 +234,7 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 	}
 	relevant = uniqueServiceIDs(relevant)
 	affected = uniqueServiceIDs(affected)
+	stopping = uniqueServiceIDs(stopping)
 	revisions := []controlRevision{}
 	for _, id := range relevant {
 		e := s.entries[id]
@@ -266,7 +294,7 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 			return control.PlanState{}, controlError("invalid_request", "Invalid Docker dependency targets")
 		}
 	}
-	resourceKeys, resourceBindings, resourceErr := s.resourceEvidence(ctx, req, relevant)
+	resourceKeys, resourceBindings, stopContainers, resourceErr := s.resourceEvidence(ctx, req, relevant, stopping, globalLegacyDocker)
 	if err := ctx.Err(); err != nil {
 		return control.PlanState{}, err
 	}
@@ -275,6 +303,9 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 	}
 	conflicts := []model.PortConflict{}
 	warnings := []string{}
+	if global && action != "start" && len(globalLegacyDocker) > 0 {
+		warnings = append(warnings, fmt.Sprintf("Stop legacy Compose services: %s", strings.Join(globalLegacyDocker, ", ")))
+	}
 	if action == "release" || composite {
 		var err error
 		conflicts, err = observe.FindConflicts(ctx, s.ports, process.NewReader(), releasePorts, owned)
@@ -298,6 +329,13 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 		resourceKeys = append(resourceKeys, control.ProcessLockKey(conflict.Identity))
 	}
 	sort.Strings(resourceKeys)
+	var stopScope *control.StopScope
+	if action == "stop" || action == "restart" {
+		stopScope = &control.StopScope{Nodes: make([]string, 0, len(stopping)), Containers: stopContainers}
+		for _, id := range stopping {
+			stopScope.Nodes = append(stopScope.Nodes, string(id))
+		}
+	}
 	binding, _ := json.Marshal(struct {
 		Config       string
 		Inputs       map[string]string
@@ -307,8 +345,11 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 		Resources    []string
 		ResourceKeys []string
 		Conflicts    []model.PortConflict
-	}{fmt.Sprintf("%x", sha256.Sum256(config)), inputs, req, revisions, affected, resourceBindings, resourceKeys, conflicts})
-	out := control.PlanState{Fingerprint: fmt.Sprintf("%x", sha256.Sum256(binding)), Affected: []string{}, Warnings: warnings, Data: controlExecution{ResourceKeys: resourceKeys, IDs: append([]model.ServiceID{}, ids...), Conflicts: append([]model.PortConflict{}, conflicts...), Ports: append([]model.Port{}, releasePorts...)}}
+		Stop         *control.StopScope
+	}{fmt.Sprintf("%x", sha256.Sum256(config)), inputs, req, revisions, affected, resourceBindings, resourceKeys, conflicts, stopScope})
+	out := control.PlanState{Fingerprint: fmt.Sprintf("%x", sha256.Sum256(binding)), Affected: []string{}, Stop: stopScope, Warnings: warnings, Data: controlExecution{
+		ResourceKeys: resourceKeys, IDs: ids, Stopping: stopping, LegacyOrder: globalLegacyDocker, Conflicts: conflicts, Ports: releasePorts,
+	}}
 	for _, id := range affected {
 		out.Affected = append(out.Affected, string(id))
 	}
@@ -318,7 +359,7 @@ func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest)
 	if composite {
 		launchReq := req
 		launchReq.Action = strings.TrimPrefix(req.Action, "release-")
-		launch, err := b.PlanState(ctx, launchReq)
+		launch, err := b.planState(ctx, launchReq)
 		if err != nil {
 			return control.PlanState{}, err
 		}
@@ -393,6 +434,24 @@ func (b *ControlBackend) Execute(ctx context.Context, req control.PlanRequest, s
 	if !ok {
 		return nil, controlError("invalid_request", "Missing execution plan")
 	}
+	if !slices.Equal(execution.ResourceKeys, executionKeys.ResourceKeys) {
+		return nil, controlError("plan_conflict", "Resource lock scope changed; request a new plan")
+	}
+	if b.checkImpact != nil && current.Stop != nil && (len(current.Stop.Nodes) > 0 || len(current.Stop.Containers) > 0) {
+		plan := control.Plan{SessionID: b.identity.SessionID, Action: req.Action, Affected: current.Affected, Stop: current.Stop}
+		if err := b.checkImpact(ctx, plan); err != nil {
+			return nil, err
+		}
+		if len(current.Stop.Containers) > 0 {
+			// An external Docker replacement during inventory collection can
+			// change what the retained service name identifies.
+			if fresh, err := b.PlanState(ctx, req); err != nil {
+				return nil, err
+			} else if fresh.Fingerprint != current.Fingerprint {
+				return nil, controlError("plan_conflict", "Resource evidence changed during the shared consumer check; request a new plan")
+			}
+		}
+	}
 	executeAction := req.Action
 	if strings.HasPrefix(executeAction, "release-") {
 		approved, valid := state.Data.(controlExecution)
@@ -409,16 +468,25 @@ func (b *ControlBackend) Execute(ctx context.Context, req control.PlanRequest, s
 		executeAction = strings.TrimPrefix(executeAction, "release-")
 	}
 	switch executeAction {
-	case "start":
+	case "start", "all-start":
 		err = b.session.Start(ctx, execution.IDs)
 	case "stop":
-		err = b.session.Stop(ctx, execution.IDs)
+		err = b.session.stopTargets(ctx, execution.Stopping)
 	case "restart":
-		err = b.session.Restart(ctx, execution.IDs)
-	case "all-start", "all-stop", "all-restart":
-		err = b.session.AllAction(ctx, strings.TrimPrefix(executeAction, "all-"))
+		err = b.session.restartTargets(ctx, execution.Stopping)
+	case "all-stop", "all-restart":
+		err = b.session.applyAllStop(ctx, strings.TrimPrefix(executeAction, "all-"), execution.Stopping, execution.LegacyOrder)
 	case "docker-start", "docker-stop", "docker-restart":
-		err = b.session.DockerAction(ctx, strings.TrimPrefix(executeAction, "docker-"), req.Targets)
+		switch {
+		case len(b.session.resources) == 0:
+			err = b.session.applyLegacyDockerAction(ctx, strings.TrimPrefix(executeAction, "docker-"), req.Targets, execution.Stopping)
+		case executeAction == "docker-stop":
+			err = b.session.stopTargets(ctx, execution.Stopping)
+		case executeAction == "docker-restart":
+			err = b.session.restartTargets(ctx, execution.Stopping)
+		default:
+			err = b.session.Start(ctx, execution.IDs)
+		}
 	case "release":
 		approved, valid := state.Data.(controlExecution)
 		if !valid {

@@ -131,7 +131,7 @@ func inputDigest(path string) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(rows.String()))), nil
 }
 
-func (s *Session) sampleContracts(ctx context.Context, gens map[model.ServiceID]uint64, ports map[model.ServiceID][]model.PortObservation, owned map[model.ServiceID][]model.ProcessIdentity) map[model.ServiceID]model.DockerSnapshot {
+func (s *Session) sampleContracts(ctx context.Context, resourceRevision uint64, gens map[model.ServiceID]uint64, specs map[model.ServiceID]model.Service, ports map[model.ServiceID][]model.PortObservation, owned map[model.ServiceID][]model.ProcessIdentity) map[model.ServiceID]model.DockerSnapshot {
 	type result struct {
 		available        bool
 		identity, reason string
@@ -147,11 +147,7 @@ func (s *Session) sampleContracts(ctx context.Context, gens map[model.ServiceID]
 		if services[key] == nil {
 			services[key] = map[string]bool{}
 		}
-		services[key][s.entries[id].spec.Resource.Service] = true
-	}
-	specs := map[model.ServiceID]model.Service{}
-	for _, spec := range s.workspace.Services() {
-		specs[spec.ID] = spec
+		services[key][specs[id].Resource.Service] = true
 	}
 	allRows := []model.DockerSnapshot{}
 	for key, m := range managers {
@@ -183,7 +179,7 @@ func (s *Session) sampleContracts(ctx context.Context, gens map[model.ServiceID]
 	}
 	for id, m := range s.resources {
 		key := m.ScopeKey()
-		n := s.entries[id].spec
+		n := specs[id]
 		available, identity := resourceAvailable(n.Resource, cache[key])
 		reason := reasons[key]
 		if !available && reason == "" {
@@ -193,13 +189,13 @@ func (s *Session) sampleContracts(ctx context.Context, gens map[model.ServiceID]
 	}
 	observed := map[model.ServiceID][]model.ProcessIdentity{}
 	observedErrors := map[model.ServiceID]error{}
-	for id, e := range s.entries {
-		if e.spec.Control != "observe" {
+	for id, spec := range specs {
+		if spec.Control != "observe" {
 			continue
 		}
-		ids, err := observedIdentity(ctx, s.ports, e.spec)
+		ids, err := observedIdentity(ctx, s.ports, spec)
 		if err == nil {
-			err = observe.CheckHealth(ctx, *e.spec.Ready)
+			err = observe.CheckHealth(ctx, *spec.Ready)
 		}
 		observed[id] = ids
 		observedErrors[id] = err
@@ -209,11 +205,24 @@ func (s *Session) sampleContracts(ctx context.Context, gens map[model.ServiceID]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.resources) > 0 {
+	// Lifecycle actions publish fresh Docker evidence before releasing their
+	// consumers. A periodic read started before that publish cannot replace it.
+	if resourceRevision != s.resourceDockerRevision {
+		results = nil
+		external = nil
+	} else if len(s.resources) > 0 {
+		previous := map[string][]model.DockerSnapshot{}
+		for _, row := range s.dockerRows {
+			previous[row.Service] = append(previous[row.Service], row)
+		}
 		s.dockerRows = nil
 		s.dockerError = ""
 		for _, n := range s.workspace.Services() {
 			if n.Resource == nil {
+				continue
+			}
+			if s.entries[n.ID].gen != gens[n.ID] {
+				s.dockerRows = append(s.dockerRows, previous[string(n.ID)]...)
 				continue
 			}
 			key := s.resources[n.ID].ScopeKey()
@@ -359,6 +368,22 @@ func (s *Session) rememberResourceObservation(id model.ServiceID, gen uint64, se
 		e.resourceRunning = running
 		if replace {
 			e.resourceMutation = false
+			s.resourceDockerRevision++
+			// Publish the dependency's identity before its consumers proceed.
+			// The next periodic observation will add metrics to these rows.
+			current := make([]model.DockerSnapshot, 0, len(s.dockerRows))
+			for _, row := range s.dockerRows {
+				if row.Service != string(id) {
+					current = append(current, row)
+				}
+			}
+			for _, row := range rows {
+				if row.Service == service {
+					row.Service, row.Name = string(id), e.spec.Name
+					current = append(current, row)
+				}
+			}
+			s.dockerRows = current
 		}
 	}
 }

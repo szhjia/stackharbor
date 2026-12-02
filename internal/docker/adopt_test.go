@@ -167,22 +167,23 @@ func TestAdoptedPlanEvidenceUsesOneFreshSnapshotForWholeScope(t *testing.T) {
 	}
 
 	calls = nil
-	keys, binding, err := manager.PlanEvidence(ctx, []string{"api"})
-	if err != nil || len(keys) != 1 || binding == "" {
-		t.Fatalf("invalid plan evidence: %v %q %v", keys, binding, err)
+	evidence, err := manager.PlanEvidence(ctx, []string{"api"})
+	if err != nil || len(evidence.Keys) != 1 || evidence.Binding == "" ||
+		evidence.Endpoint == "" || len(evidence.Instances) != 1 || !slices.Equal(evidence.Instances["api"], []string{apiID}) {
+		t.Fatalf("invalid plan evidence: %+v %v", evidence, err)
 	}
 	if !slices.Equal(calls, []string{"info", "ps", "inspect"}) {
 		t.Fatalf("unexpected Docker reads: %v", calls)
 	}
 
 	health = "unhealthy"
-	nextKeys, nextBinding, err := manager.PlanEvidence(ctx, []string{"api"})
-	if err != nil || !slices.Equal(nextKeys, keys) || nextBinding == binding {
-		t.Fatalf("fresh health not reflected in plan: %v %q %v", nextKeys, nextBinding, err)
+	next, err := manager.PlanEvidence(ctx, []string{"api"})
+	if err != nil || !slices.Equal(next.Keys, evidence.Keys) || next.Binding == evidence.Binding {
+		t.Fatalf("fresh health not reflected in plan: %+v %v", next, err)
 	}
 
 	dbID = strings.Repeat("c", 64)
-	if _, _, err = manager.PlanEvidence(ctx, []string{"api"}); err == nil {
+	if _, err = manager.PlanEvidence(ctx, []string{"api"}); err == nil {
 		t.Fatal("accepted a replacement in the unselected part of the pinned scope")
 	}
 }

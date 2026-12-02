@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/observe"
 	"github.com/szhjia/stackharbor/internal/process"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,9 +25,10 @@ type fakeHandle struct {
 	complete bool
 	stops    *[]string
 	id       string
+	owned    []model.ProcessIdentity
 }
 
-func (h *fakeHandle) Identities() []model.ProcessIdentity { return nil }
+func (h *fakeHandle) Identities() []model.ProcessIdentity { return h.owned }
 func (h *fakeHandle) Done() <-chan runner.ExitResult      { return h.done }
 func (h *fakeHandle) Stop(context.Context, model.StopPolicy) runner.StopResult {
 	h.mu.Lock()
@@ -255,5 +258,116 @@ func TestStopCancelsProbeAndRejectsOldGeneration(t *testing.T) {
 	}
 	if s.Snapshot().Services[0].State != "stopped" {
 		t.Fatal("old probe changed state")
+	}
+}
+
+type interruptedStopRunner struct {
+	entered, canceled, release chan struct{}
+	handle                     runner.Handle
+}
+
+func (r interruptedStopRunner) Start(ctx context.Context, _ model.Service, _ func(string, string)) (runner.Handle, error) {
+	close(r.entered)
+	<-ctx.Done()
+	close(r.canceled)
+	<-r.release
+	return r.handle, nil
+}
+
+func TestInterruptedUpstreamStopCanResumeAfterLaunchDrains(t *testing.T) {
+	upstream := service("app/db")
+	node := service("app/api", upstream.ID)
+	s, _ := setup(t, upstream, node)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	upstreamIDs := []model.ServiceID{upstream.ID}
+	if err := s.Start(ctx, upstreamIDs); err != nil {
+		t.Fatal(err)
+	}
+	stopped := []string{}
+	lateHandle := &fakeHandle{
+		done: make(chan runner.ExitResult, 1), complete: true, stops: &stopped, id: string(node.ID),
+		owned: []model.ProcessIdentity{{PID: 42, CreatedMillis: 1234}},
+	}
+	r := interruptedStopRunner{entered: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{}), handle: lateHandle}
+	s.runner = r
+	release := sync.OnceFunc(func() { close(r.release) })
+	defer release()
+	ids := []model.ServiceID{node.ID}
+	start := make(chan error, 1)
+	go func() { start <- s.Start(ctx, ids) }()
+	select {
+	case <-r.entered:
+	case <-ctx.Done():
+		t.Fatal("runner did not enter startup")
+	}
+	stopCtx, cancelStop := context.WithCancel(ctx)
+	defer cancelStop()
+	stop := make(chan error, 1)
+	go func() { stop <- s.Stop(stopCtx, upstreamIDs) }()
+	select {
+	case <-r.canceled:
+	case <-ctx.Done():
+		t.Fatal("stop did not cancel the launch")
+	}
+	cancelStop()
+	if err := <-stop; !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop error = %v, want cancellation", err)
+	}
+	if err := <-start; err == nil {
+		t.Fatal("canceled launch reported success")
+	}
+	backend := NewControlBackend(s, control.Identity{})
+	snapshot, err := backend.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitingNode := slices.IndexFunc(snapshot.Nodes, func(n control.Node) bool { return n.ID == string(node.ID) })
+	if waitingNode < 0 {
+		t.Fatal("snapshot lost the descendant")
+	}
+	if got := snapshot.Nodes[waitingNode]; got.State != "stopping" || len(got.ResourceRefs) != 0 || !slices.Equal(got.AllowedActions, []string{"stop"}) {
+		t.Fatalf("interrupted stop without a process handle cannot be retried from snapshot: %+v", got)
+	}
+	if err := s.Start(ctx, ids); err == nil {
+		t.Fatal("replacement started before original launch drained")
+	}
+	request := control.PlanRequest{Action: "stop", Targets: []string{string(upstream.ID)}}
+	plan, err := backend.PlanState(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(plan.Affected, string(node.ID)) {
+		t.Fatalf("retry of upstream stop missed the stopping descendant: %v", plan.Affected)
+	}
+	s.mu.Lock()
+	launchDone := s.entries[node.ID].launched
+	s.mu.Unlock()
+	release()
+	select {
+	case <-launchDone:
+	case <-ctx.Done():
+		t.Fatal("canceled launch did not hand off its process handle")
+	}
+	var conflict *control.APIError
+	if _, err := backend.Execute(ctx, request, plan); !errors.As(err, &conflict) || conflict.Code != "plan_conflict" {
+		t.Fatalf("plan created before the handle appeared was not rejected: %v", err)
+	}
+	plan, err = backend.PlanState(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Execute(ctx, request, plan); err != nil {
+		t.Fatalf("retry stop: %v", err)
+	}
+	for _, got := range s.Snapshot().Services {
+		if got.State != "stopped" {
+			t.Fatalf("retry left %s in %s", got.Spec.ID, got.State)
+		}
+	}
+	lateHandle.mu.Lock()
+	defer lateHandle.mu.Unlock()
+	if !slices.Equal(stopped, []string{string(node.ID)}) {
+		t.Fatalf("retry did not clean the handle returned by the canceled launch: %v", stopped)
 	}
 }

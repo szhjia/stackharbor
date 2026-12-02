@@ -56,6 +56,7 @@ func (c *Coordinator) Plan(ctx context.Context, req PlanRequest) (Plan, error) {
 	}
 	c.mu.Lock()
 	closed := c.closing
+	configurationRevision := c.configRevision
 	c.mu.Unlock()
 	if closed {
 		return Plan{}, apiError("session_closed", "Session is closing")
@@ -71,6 +72,9 @@ func (c *Coordinator) Plan(ctx context.Context, req PlanRequest) (Plan, error) {
 	if c.closing {
 		return Plan{}, apiError("session_closed", "Session is closing")
 	}
+	if configurationRevision != c.configRevision {
+		return Plan{}, apiError("plan_conflict", "Environment reloaded while preparing the plan; request a new plan")
+	}
 	now := c.opts.Now().UTC()
 	for id, p := range c.plans {
 		if !now.Before(p.public.ExpiresAt) {
@@ -80,7 +84,7 @@ func (c *Coordinator) Plan(ctx context.Context, req PlanRequest) (Plan, error) {
 	if len(c.plans) >= maximumPlans {
 		return Plan{}, apiError("plan_capacity", "Too many unexpired plans")
 	}
-	p := Plan{ID: c.opts.NewID(), SessionID: c.identity.SessionID, Action: req.Action, Targets: append([]string{}, req.Targets...), Affected: append([]string{}, state.Affected...), ExpiresAt: now.Add(planTTL), Fingerprint: state.Fingerprint, Warnings: append([]string{}, state.Warnings...)}
+	p := Plan{ID: c.opts.NewID(), SessionID: c.identity.SessionID, Action: req.Action, Targets: append([]string{}, req.Targets...), Affected: append([]string{}, state.Affected...), Stop: state.Stop, ExpiresAt: now.Add(planTTL), Fingerprint: state.Fingerprint, Warnings: append([]string{}, state.Warnings...)}
 	c.plans[p.ID] = storedPlan{public: p, request: req, state: state}
 	return copyPlan(p), nil
 }

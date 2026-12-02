@@ -2,6 +2,7 @@ package sessionhost
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -95,6 +96,30 @@ func TestRemoteObservationMetadataSurvivesChangedOrMissingLocalFiles(t *testing.
 	}
 	if !w.Services()[0].InAllActions() {
 		t.Fatal("projection mutated local workspace")
+	}
+}
+
+func TestRemoteKeepsLegacyDependenciesOutOfMixedDockerActions(t *testing.T) {
+	snapshot := model.Snapshot{
+		DockerFile:   "compose.yaml",
+		Docker:       []model.DockerSnapshot{{ID: "explicit", EndpointIdentity: "daemon", Service: "resource/db"}},
+		LegacyDocker: []model.DockerSnapshot{{ID: "legacy", EndpointIdentity: "daemon", Service: "legacy-db"}},
+		Services:     []model.ServiceSnapshot{{Spec: model.Service{ID: "app/api"}, DockerDependencies: []string{"legacy-db"}}},
+	}
+	raw, err := json.Marshal(control.ProjectSnapshot(control.Identity{}, snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dto control.Snapshot
+	if err := json.Unmarshal(raw, &dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.Containers) != 2 || len(dto.Nodes[0].DependencyResourceRefs) != 1 || dto.Nodes[0].DependencyResourceRefs[0] != dto.Containers[1].ResourceRef {
+		t.Fatalf("legacy consumer evidence disappeared from the DTO: %+v", dto)
+	}
+	got := remoteSnapshot(model.Workspace{}, dto)
+	if len(got.Docker) != 1 || got.Docker[0].Service != "resource/db" || len(got.LegacyDocker) != 1 || got.LegacyDocker[0].Service != "legacy-db" {
+		t.Fatalf("desktop TUI treats secondary legacy rows as actionable: %+v", got)
 	}
 }
 

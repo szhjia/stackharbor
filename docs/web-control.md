@@ -143,7 +143,10 @@ Existing PID records are observed, never automatically adopted as managed apps.
 Explicit workspace close stops owned processes using the shared 30-second cleanup budget, restores
 the terminal, and records a bound completion result. Persistent and observe-only
 Compose resources are retained. Explicit stop/restart of a managed resource has
-its own confirmation and shared-consumer checks. StackHarbor never deletes
+its own confirmation and shared-consumer checks. The session checks active
+consumers under the resource locks before executing a stop or restart, for
+terminal, CLI and Web clients. Plans distinguish the actual stop scope from
+dependencies that are only needed for readiness. StackHarbor never deletes
 volumes. Docker identity includes engine endpoint, Compose project, service and
 container identity; container replacement invalidates a prior plan. Resource
 coverage may be partial when another session or identity is unavailable.

@@ -128,6 +128,15 @@ func (m *Manager) validate(names []string) error {
 	return nil
 }
 func (m *Manager) Action(ctx context.Context, action string, names []string) error {
+	return m.action(ctx, action, names, false)
+}
+
+// StartDependency makes a service available without reconciling existing replicas.
+func (m *Manager) StartDependency(ctx context.Context, name string) error {
+	return m.action(ctx, "start", []string{name}, true)
+}
+
+func (m *Manager) action(ctx context.Context, action string, names []string, preserveInstances bool) error {
 	for !m.mu.TryLock() {
 		select {
 		case <-ctx.Done():
@@ -178,6 +187,13 @@ func (m *Manager) Action(ctx context.Context, action string, names []string) err
 	switch action {
 	case "start":
 		args = append(args, "up", "-d", "--no-deps", "--no-build", "--wait", "--wait-timeout", "60")
+		if preserveInstances {
+			found, err := m.startExistingDependency(ctx, names[0])
+			if found || err != nil {
+				return err
+			}
+			args = append(args, "--no-recreate", "--remove-orphans=false")
+		}
 	case "stop":
 		args = append(args, "stop", "--timeout", "15")
 	case "restart":
@@ -196,6 +212,37 @@ func (m *Manager) Action(ctx context.Context, action string, names []string) err
 	args = append(args, names...)
 	_, err = m.run(ctx, args...)
 	return err
+}
+
+// Compose up can reconcile networks and remove replicas even with
+// --no-recreate. When instances exist, start only their exact stopped IDs.
+func (m *Manager) startExistingDependency(ctx context.Context, name string) (bool, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, identityTimeout)
+	const replicaStatus = `{{if ne (.Label "com.docker.compose.oneoff") "True"}}{{.ID}} {{.State}}{{end}}`
+	raw, err := m.run(probeCtx, append(m.args(), "ps", "--all", "--format", replicaStatus, "--orphans=false", "--no-trunc", name)...)
+	cancel()
+	if err != nil {
+		return false, err
+	}
+	found := false
+	args := []string{"container", "start"}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) != 2 || !fullContainerID.MatchString(fields[0]) {
+			return false, fmt.Errorf("Unable to verify Compose dependency replicas")
+		}
+		found = true
+		if fields[1] == "created" || fields[1] == "exited" {
+			args = append(args, fields[0])
+		}
+	}
+	if len(args) > 2 {
+		_, err = m.run(ctx, args...)
+	}
+	return found, err
 }
 
 // Dependencies are started explicitly in order; a single-container action never starts migrations implicitly.

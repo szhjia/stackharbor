@@ -55,7 +55,6 @@ type Gateway struct {
 	collector *inventory.Collector
 	mu        sync.Mutex
 	plans     map[string]retainedPlan
-	closes    map[string]retainedClose
 	liveMu    sync.RWMutex
 	live      *liveInventory
 	hub       *EventHub
@@ -70,7 +69,7 @@ func NewGateway(host string, options Options) *Gateway {
 	if source == nil {
 		source = registrySource{options.Namespace}
 	}
-	return &Gateway{host: host, options: options, auth: newAuth(cookiePrefix + fmt.Sprintf("%x", digest[:12])), collector: inventory.New(source, inventory.Options{}), plans: map[string]retainedPlan{}, closes: map[string]retainedClose{}, hub: NewEventHub()}
+	return &Gateway{host: host, options: options, auth: newAuth(cookiePrefix + fmt.Sprintf("%x", digest[:12])), collector: inventory.New(source, inventory.Options{}), plans: map[string]retainedPlan{}, hub: NewEventHub()}
 }
 
 type registrySource struct{ cache string }

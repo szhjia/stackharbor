@@ -18,10 +18,15 @@ import (
 
 func gatewayHost(t *testing.T) (*Gateway, *sessionhost.Host, string, string) {
 	t.Helper()
+	return gatewayHostWithOptions(t, sessionhost.Options{})
+}
+
+func gatewayHostWithOptions(t *testing.T, options sessionhost.Options) (*Gateway, *sessionhost.Host, string, string) {
+	t.Helper()
 	ns := namespace(t)
 	t.Setenv("STACKHARBOR_CACHE_DIR", ns)
 	root := t.TempDir()
-	h, err := sessionhost.New(context.Background(), model.Workspace{Root: root, Projects: []model.Project{{ID: "app", Services: []model.Service{{ID: "app/idle", Cwd: root, Command: []string{"false"}}}}}})
+	h, err := sessionhost.NewWithOptions(context.Background(), model.Workspace{Root: root, Projects: []model.Project{{ID: "app", Services: []model.Service{{ID: "app/idle", Cwd: root, Command: []string{"false"}}}}}}, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +106,7 @@ func TestGatewaySessionDTOAndConstrainedWrites(t *testing.T) {
 		t.Fatalf("consumed %d", w.Code)
 	}
 }
-func TestGatewayCloseReadsBoundCompletionAfterReopen(t *testing.T) {
+func TestGatewayCloseReadsBoundCompletionAfterGatewayAndWorkspaceReopen(t *testing.T) {
 	g, h, cookie, csrf := gatewayHost(t)
 	sid := h.SessionInfo().SessionID
 	base := "/api/v1/sessions/" + sid
@@ -138,6 +143,8 @@ func TestGatewayCloseReadsBoundCompletionAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close(context.Background())
+	g = NewGateway(g.host, g.options)
+	cookie, _ = authenticated(t, g)
 	w = request(g, "GET", base+"/operations/"+op.ID, "", g.host, "", cookie, "")
 	if w.Code != 200 {
 		t.Fatalf("reopened lookup %d %s", w.Code, w.Body.String())
@@ -151,6 +158,59 @@ func TestGatewayCloseReadsBoundCompletionAfterReopen(t *testing.T) {
 	}
 	if w := request(g, "GET", "/api/v1/sessions/"+reopened.SessionInfo().SessionID+"/operations/"+op.ID, "", g.host, "", cookie, ""); w.Code == 200 {
 		t.Fatal("cross-session journal accepted")
+	}
+	other := NewGateway(g.host, Options{Namespace: namespace(t)})
+	otherCookie, _ := authenticated(t, other)
+	if w := request(other, "GET", base+"/operations/"+op.ID, "", other.host, "", otherCookie, ""); w.Code != 503 {
+		t.Fatalf("cross-namespace journal response %d", w.Code)
+	}
+}
+
+func TestGatewayReportsUnknownWhenPrivateSubmitReplyIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantCode string
+		reject         bool
+		wantOperations int
+	}{
+		{name: "session accepted before reply was lost", wantCode: "outcome_unknown", wantOperations: 1},
+		{name: "session rejected before accepting", wantCode: "unavailable", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var submissions atomic.Int32
+			g, h, cookie, csrf := gatewayHostWithOptions(t, sessionhost.Options{
+				OnRequest: func(r *http.Request) (func(), error) {
+					if r.Method != http.MethodPost || r.URL.Path != "/v1/operations" {
+						return func() {}, nil
+					}
+					submissions.Add(1)
+					if tc.reject {
+						return nil, &control.APIError{Code: "unavailable", Message: "journal write rejected"}
+					}
+					// Abort after the coordinator and response writer have returned.
+					// The Session API's deadline wrapper has not flushed the reply.
+					return func() { panic(http.ErrAbortHandler) }, nil
+				},
+			})
+			sid := h.SessionInfo().SessionID
+			p := planStop(t, g, sid, cookie, csrf)
+			body, _ := json.Marshal(control.SubmitRequest{PlanID: p.ID, IdempotencyKey: control.NewIdempotencyKey(p.ID)})
+			route := "/api/v1/sessions/" + sid + "/operations"
+			w := request(g, "POST", route, string(body), g.host, "http://"+g.host, cookie, csrf)
+			var rejected struct {
+				Error *control.APIError `json:"error"`
+			}
+			err := json.Unmarshal(w.Body.Bytes(), &rejected)
+			if err != nil || w.Code != 503 || rejected.Error == nil || rejected.Error.Code != tc.wantCode {
+				t.Fatalf("submission status %d: %s", w.Code, w.Body.String())
+			}
+			if !tc.reject && !strings.Contains(rejected.Error.Message, "Inspect Operations") {
+				t.Fatalf("unknown outcome lacks recovery guidance: %v", rejected.Error)
+			}
+			w = request(g, "GET", route, "", g.host, "", cookie, "")
+			if w.Code != 200 || len(data[[]control.Operation](t, w.Body.Bytes())) != tc.wantOperations || submissions.Load() != 1 {
+				t.Fatalf("expected %d operations from one submit, got %d submissions and %d %s", tc.wantOperations, submissions.Load(), w.Code, w.Body.String())
+			}
+		})
 	}
 }
 func sharedInventory(sid string) inventory.Inventory {

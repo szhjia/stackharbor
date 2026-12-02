@@ -93,6 +93,11 @@ processes, occupied ports, uncertain observations, older records without a saved
 scope, and unverified Docker or task effects keep the workspace blocked. A restart
 of the engine in the same OS boot also requires explicit review.
 
+The engine records a write task's intent before its command runs. If the task
+fails or is interrupted, review the task effects listed in the recovery plan
+before acknowledging. Process cleanup and verification of a later attempt
+preserve the earlier task's pending recovery.
+
 Inspect an unclean workspace with the matching cached CLI:
 
 ```sh
@@ -112,6 +117,10 @@ invocation's environment; app-created sessions use a bounded (10 second) default
 shell export in the workspace. YAML overrides that environment. Different
 workspaces can use different toolchains without changing process-global cwd or
 PATH. Environment secrets stay in memory.
+
+An explicit workspace configuration must match the file selected by an open
+session. Close the session before opening the same root with another file.
+Opening an offline workspace by root uses its saved configuration if it has one.
 
 ## Upgrades and uninstall
 

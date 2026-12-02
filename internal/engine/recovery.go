@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"syscall"
 	"time"
@@ -28,6 +29,7 @@ type RecoveryPlan struct {
 	Processes            []RecoveryProcess `json:"processes"`
 	RequiresManualReview bool              `json:"requires_manual_review"`
 	Warnings             []string          `json:"warnings"`
+	recordFingerprint    [sha256.Size]byte
 }
 type recoveryRequest struct {
 	Root            string `json:"root"`
@@ -49,14 +51,34 @@ func (s *Server) recoveryPlan(r *http.Request, root, namespace string) (Recovery
 		s.state.mu.Unlock()
 		return RecoveryPlan{}, &control.APIError{Code: "not_found", Message: "Workspace has no pending recovery"}
 	}
-	raw, _ := json.Marshal(entry.Attempts)
+	record, err := recoveryRecordFingerprint(entry)
+	if err != nil {
+		s.state.mu.Unlock()
+		return RecoveryPlan{}, err
+	}
 	attempts := maps.Clone(entry.Attempts)
+	tasks := slices.Sorted(maps.Keys(entry.UnverifiedTasks))
+	scope := entry.RecoveryScope
+	legacyTasks := scope != nil && !scope.TaskWritesTracked && len(scope.Tasks) > 0 && legacyTaskEffectsUnverified(*entry, scope.Tasks)
 	s.state.mu.Unlock()
-	plan := RecoveryPlan{Root: request.Root, Namespace: request.Namespace, Processes: observeRecoveryProcesses(r.Context(), process.NewReader(), attempts), RequiresManualReview: true, Warnings: []string{"An unclean engine may have missed descendants. Only recorded, identity-verified processes can be stopped. Review unknown processes before acknowledging recovery.", "Stop sends TERM, then KILL after a 5-second grace period, only to identities shown in this plan."}}
+	plan := RecoveryPlan{Root: request.Root, Namespace: request.Namespace, Processes: observeRecoveryProcesses(r.Context(), process.NewReader(), attempts), RequiresManualReview: true, Warnings: []string{"An unclean engine may have missed descendants. Only recorded, identity-verified processes can be stopped. Review unknown processes before acknowledging recovery.", "Stop sends TERM, then KILL after a 5-second grace period, only to identities shown in this plan."}, recordFingerprint: record}
+	if len(tasks) > 0 {
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf("Review the pending effects of write tasks %v before acknowledging recovery.", tasks))
+	} else if legacyTasks {
+		plan.Warnings = append(plan.Warnings, "The previous journal may have missed dependency task effects. Review task effects before acknowledging recovery.")
+	}
 	view, _ := json.Marshal(plan.Processes)
-	sum := sha256.Sum256(append(raw, view...))
+	sum := sha256.Sum256(append(record[:], view...))
 	plan.PlanID = fmt.Sprintf("%x", sum)
 	return plan, nil
+}
+
+func recoveryRecordFingerprint(entry *workspaceState) ([sha256.Size]byte, error) {
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(data), nil
 }
 
 func observeRecoveryProcesses(ctx context.Context, reader process.Reader, attempts map[string]attempt) []RecoveryProcess {
@@ -112,7 +134,7 @@ func (s *Server) recovery(w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	if plan.PlanID != request.PlanID {
-		return nil, &control.APIError{Code: "plan_conflict", Message: "Recovery process identities changed; review a fresh plan"}
+		return nil, &control.APIError{Code: "plan_conflict", Message: "Recovery scope changed; review a fresh plan"}
 	}
 	switch request.Action {
 	case "stop":
@@ -165,6 +187,13 @@ func (s *Server) recovery(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		s.state.mu.Lock()
 		defer s.state.mu.Unlock()
+		current, err := recoveryRecordFingerprint(s.state.entries[key])
+		if err != nil {
+			return nil, err
+		}
+		if current != plan.recordFingerprint {
+			return nil, &control.APIError{Code: "plan_conflict", Message: "Recovery scope changed; review a fresh plan"}
+		}
 		if err = s.clearRecoveryLocked(key); err != nil {
 			return nil, err
 		}

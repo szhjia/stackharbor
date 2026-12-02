@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"github.com/szhjia/stackharbor/internal/buildinfo"
 	"github.com/szhjia/stackharbor/internal/control"
-	"github.com/szhjia/stackharbor/internal/discovery"
 	"github.com/szhjia/stackharbor/internal/docker"
-	"github.com/szhjia/stackharbor/internal/graph"
 	"github.com/szhjia/stackharbor/internal/inventory"
 	"github.com/szhjia/stackharbor/internal/logs"
 	"github.com/szhjia/stackharbor/internal/observe"
@@ -387,6 +385,9 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 		select {
 		case <-h.host.Done():
 		default:
+			if r.Workspace != "" && r.Workspace != h.workspace {
+				return supervisor.SessionInfo{}, liveWorkspaceConfigurationConflict()
+			}
 			return h.host.SessionInfo(), nil
 		}
 	}
@@ -396,44 +397,66 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 		s.state.mu.Unlock()
 		return supervisor.SessionInfo{}, &control.APIError{Code: "recovery_conflict", Message: "Workspace requires explicit recovery; no startup was replayed"}
 	}
+	if entry != nil && r.Workspace == "" {
+		r.Workspace = entry.Record.Workspace
+	}
 	s.state.mu.Unlock()
-	env := r.Environment
-	if r.Shell || env == nil {
-		env, err = ShellEnvironment(ctx, r.Root)
-		if err != nil {
-			return supervisor.SessionInfo{}, err
-		}
-	}
-	w := discovery.Discover(ctx, discovery.Options{Root: r.Root, RootExplicit: true, WorkspaceFile: r.Workspace, Environment: env})
-	_, ds := graph.Build(w.Services())
-	w.Diagnostics = append(w.Diagnostics, ds...)
-	if err = ctx.Err(); err != nil {
-		return supervisor.SessionInfo{}, err
-	}
-	if w.Invalid() || len(w.Services()) == 0 {
-		return supervisor.SessionInfo{}, &control.APIError{Code: "invalid_request", Message: "Workspace has no valid registered services; validate its StackHarbor YAML first"}
-	}
-	s.state.mu.Lock()
-	if entry == nil {
-		entry = &workspaceState{Record: WorkspaceRecord{Root: r.Root, Namespace: r.Namespace, Workspace: r.Workspace, State: "offline", UpdatedAt: time.Now().UTC()}, Attempts: map[string]attempt{}}
-		s.state.entries[key] = entry
-	}
-	entry.RecoveryScope = captureRecoveryScope(w, s.bootID)
-	err = s.state.saveLocked()
-	s.state.mu.Unlock()
+	w, env, err := loadManagedWorkspace(ctx, r)
 	if err != nil {
 		return supervisor.SessionInfo{}, err
 	}
 	journal := workspaceJournal{s.state, key}
-	host, err := sessionhost.NewWithOptions(s.ctx, w, sessionhost.Options{Namespace: r.Namespace, Managed: true, Environment: env, Reader: s.owners, MetricReader: s.metrics, Ports: s.ports, Runner: runner.NewManaged(s.owners, journal), ExternalObservation: true, OnRequest: s.beginRequest, BeforeSubmit: journal.BeforeSubmit, AfterClose: journal.Closed, ObservationCache: s.dockerCache})
+	// Host construction can publish its socket before returning. Admit requests
+	// only after the selected profile and matching recovery scope are durable.
+	var admitted atomic.Bool
+	var admissionMu sync.Mutex
+	closed := false
+	host, err := sessionhost.NewWithOptions(s.ctx, w, sessionhost.Options{
+		Namespace: r.Namespace, Managed: true, Environment: env, Reader: s.owners,
+		MetricReader: s.metrics, Ports: s.ports, Runner: runner.NewManaged(s.owners, journal),
+		ExternalObservation: true, BeforeSubmit: journal.BeforeSubmit,
+		ObservationCache: s.dockerCache, TaskWrites: journal,
+		OnRequest: func(request *http.Request) (func(), error) {
+			if !admitted.Load() {
+				return nil, &control.APIError{Code: "unavailable", Message: "Workspace session is initializing"}
+			}
+			return s.beginRequest(request)
+		},
+		AfterClose: func(operation control.Operation) {
+			admissionMu.Lock()
+			closed = true
+			wasAdmitted := admitted.Load()
+			admissionMu.Unlock()
+			if wasAdmitted {
+				journal.Closed(operation)
+			}
+		},
+	})
 	if err != nil {
 		return supervisor.SessionInfo{}, err
 	}
-	s.budget.Register(host.Controller().Logs())
-	s.mu.Lock()
-	s.hosts[key] = &hosted{host: host, environment: append([]string{}, env...), workspace: r.Workspace}
-	delete(s.recoveryChecks, key)
-	s.mu.Unlock()
+	admissionMu.Lock()
+	err = s.ctx.Err()
+	if err == nil && closed {
+		err = fmt.Errorf("workspace session closed before initialization completed")
+	}
+	if err == nil {
+		err = s.saveOpenedWorkspace(key, r, captureRecoveryScope(w, s.bootID))
+	}
+	if err == nil {
+		s.budget.Register(host.Controller().Logs())
+		s.mu.Lock()
+		s.hosts[key] = &hosted{host: host, environment: append([]string{}, env...), workspace: w.WorkspaceFile}
+		delete(s.recoveryChecks, key)
+		s.mu.Unlock()
+		admitted.Store(true)
+	}
+	admissionMu.Unlock()
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return supervisor.SessionInfo{}, errors.Join(err, host.Close(cleanup))
+	}
 	s.wakeObservation()
 	go func() {
 		<-host.Done()
@@ -627,18 +650,12 @@ func (s *Server) reload(ctx context.Context, r OpenRequest) (supervisor.SessionI
 	if h == nil {
 		return supervisor.SessionInfo{}, fmt.Errorf("workspace has no live session")
 	}
-	env := r.Environment
-	if r.Shell || env == nil {
-		env, err = ShellEnvironment(ctx, r.Root)
-		if err != nil {
-			return supervisor.SessionInfo{}, err
-		}
+	if r.Workspace != "" && r.Workspace != h.workspace {
+		return supervisor.SessionInfo{}, liveWorkspaceConfigurationConflict()
 	}
-	w := discovery.Discover(ctx, discovery.Options{Root: r.Root, RootExplicit: true, WorkspaceFile: h.workspace, Environment: env})
-	if w.Invalid() {
-		return supervisor.SessionInfo{}, fmt.Errorf("workspace validation failed")
-	}
-	if err = ctx.Err(); err != nil {
+	r.Workspace = h.workspace
+	w, env, err := loadManagedWorkspace(ctx, r)
+	if err != nil {
 		return supervisor.SessionInfo{}, err
 	}
 	s.observationMu.Lock()

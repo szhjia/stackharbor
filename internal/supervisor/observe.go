@@ -24,6 +24,7 @@ func (s *Session) sample(ctx context.Context) {
 	owned := map[model.ServiceID][]model.ProcessIdentity{}
 	gens := map[model.ServiceID]uint64{}
 	specs := map[model.ServiceID]model.Service{}
+	resourceRevision := s.resourceDockerRevision
 	for id, e := range s.entries {
 		gens[id] = e.gen
 		specs[id] = e.spec
@@ -80,19 +81,22 @@ func (s *Session) sample(ctx context.Context) {
 		return
 	}
 
-	dockerRows, dockerError := s.docker.Observe(ctx)
+	docker := s.observeLegacyDocker(ctx)
 	if len(s.resources) == 0 {
-		dockerRows = s.docker.SampleMetrics(ctx, dockerRows)
+		docker.rows = s.docker.SampleMetrics(ctx, docker.rows)
 	}
-	externalDocker := s.sampleContracts(ctx, gens, ports, owned)
-	if len(s.resources) == 0 && dockerError == "" {
-		externalDocker = externalDockerServices(specs, ports, owned, dockerRows)
+	externalDocker := s.sampleContracts(ctx, resourceRevision, gens, specs, ports, owned)
+	if len(s.resources) == 0 && docker.reason == "" {
+		externalDocker = externalDockerServices(specs, ports, owned, docker.rows)
 	}
 	observedStates, observedReasons := observeExternalServices(ctx, specs, ports, owned)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.resources) == 0 {
-		s.dockerRows, s.dockerError = dockerRows, dockerError
+	if ctx.Err() != nil {
+		return
+	}
+	if !s.rememberLegacyDockerLocked(docker) && len(s.resources) == 0 {
+		externalDocker = nil
 	}
 	s.tool = tool
 	s.observedAt = time.Now().UTC()
@@ -119,4 +123,33 @@ func (s *Session) sample(ctx context.Context) {
 			e.ports = ports[id]
 		}
 	}
+}
+
+type legacyDockerObservation struct {
+	sequence uint64
+	rows     []model.DockerSnapshot
+	reason   string
+}
+
+func (s *Session) observeLegacyDocker(ctx context.Context) legacyDockerObservation {
+	s.mu.Lock()
+	s.legacyDockerIssued++
+	sequence := s.legacyDockerIssued
+	s.mu.Unlock()
+	rows, reason := s.docker.Observe(ctx)
+	return legacyDockerObservation{sequence: sequence, rows: rows, reason: reason}
+}
+
+func (s *Session) rememberLegacyDockerLocked(observation legacyDockerObservation) bool {
+	// A delayed sample must not hide the instances a launch just published.
+	if observation.sequence <= s.legacyDockerApplied {
+		return false
+	}
+	s.legacyDockerApplied = observation.sequence
+	if len(s.resources) == 0 {
+		s.dockerRows, s.dockerError = observation.rows, observation.reason
+	} else {
+		s.legacyDockerRows = observation.rows
+	}
+	return true
 }

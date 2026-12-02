@@ -43,7 +43,7 @@ func TestDependencyFailurePublishesBlockedBeforeNotifyingWaiters(t *testing.T) {
 				}
 				waiting.Wait()
 				s.workers.Add(1)
-				go s.launch(ctx, child.spec.ID, child.gen)
+				go s.launch(ctx, child.spec.ID, child.gen, false)
 				states := make([]string, readers)
 				for i := range states {
 					states[i] = <-observed

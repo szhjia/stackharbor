@@ -301,10 +301,8 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			return 0
 		}
 		w.Diagnostics = append(w.Diagnostics, WriteDrafts(w.Root, drafts)...)
-		next := discovery.Discover(ctx, discovery.Options{Root: *root, WorkspaceFile: *workspace, RootExplicit: *root != ""})
-		_, check := graph.Build(next.Services())
+		next, _ := loadWorkspaceGraph(ctx, *root, *workspace)
 		w.Diagnostics = append(w.Diagnostics, next.Diagnostics...)
-		w.Diagnostics = append(w.Diagnostics, check...)
 		_ = WriteDiscovery(out, w, false)
 		if w.Invalid() {
 			return 2
@@ -383,10 +381,7 @@ func (r *readOnly) Affected([]model.ServiceID) []model.ServiceID { return nil }
 func (r *readOnly) Shutdown(context.Context) error               { return nil }
 
 func loadWorkspaceGraph(ctx context.Context, root, workspace string) (model.Workspace, *graph.Graph) {
-	w := discovery.Discover(ctx, discovery.Options{Root: root, WorkspaceFile: workspace, RootExplicit: root != ""})
-	g, ds := graph.Build(w.Services())
-	w.Diagnostics = append(w.Diagnostics, ds...)
-	return w, g
+	return discovery.DiscoverGraph(ctx, discovery.Options{Root: root, WorkspaceFile: workspace, RootExplicit: root != ""})
 }
 
 func writeDependencyPlan(out, errOut io.Writer, w model.Workspace, g *graph.Graph, action string, ids []model.ServiceID) int {
