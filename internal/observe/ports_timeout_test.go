@@ -46,13 +46,18 @@ func TestMacNumericScanRetainsIPv4AndIPv6ListenerIdentity(t *testing.T) {
 		defer listener.Close()
 		ports = append(ports, model.Port{Number: listener.Addr().(*net.TCPAddr).Port})
 	}
-	rows := NewPortProbe().Observe(context.Background(), ports, nil)
-	if len(rows) != 2 {
-		t.Fatal(rows)
-	}
-	for _, row := range rows {
-		if row.Status != "external" || len(row.Listeners) == 0 || row.Listeners[0].PID != int32(os.Getpid()) {
-			t.Fatal("nonblocking scan lost socket or owner", row)
+	probe := NewPortProbe()
+	for _, rows := range [][]model.PortObservation{
+		probe.Observe(t.Context(), ports, nil),
+		observeDeclaredPorts(t.Context(), probe, ports, nil),
+	} {
+		if len(rows) != 2 {
+			t.Fatal(rows)
+		}
+		for _, row := range rows {
+			if row.Status != "external" || len(row.Listeners) == 0 || row.Listeners[0].PID != int32(os.Getpid()) {
+				t.Fatal("nonblocking scan lost socket or owner", row)
+			}
 		}
 	}
 }

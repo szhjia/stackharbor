@@ -275,7 +275,7 @@ func (s *Server) observeLoop() {
 			prepared = s.dockerCache.Prepare(request, managers)
 		}
 		for _, h := range hosts {
-			if s.ctx.Err() != nil {
+			if prepared.Err() != nil {
 				break
 			}
 			h.Observe(prepared)

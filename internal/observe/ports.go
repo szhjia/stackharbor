@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/szhjia/stackharbor/internal/model"
-	"github.com/szhjia/stackharbor/internal/process"
 	"net"
 	"os/exec"
 	"runtime"
@@ -14,13 +12,23 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/szhjia/stackharbor/internal/model"
+	"github.com/szhjia/stackharbor/internal/process"
 )
 
 type PortProbe interface {
 	Observe(context.Context, []model.Port, []model.ProcessIdentity) []model.PortObservation
 	CheckStart(context.Context, []model.Port) error
 }
+
 type portProbe struct{}
+
+type listenerSnapshot struct {
+	listeners map[int][]model.Listener
+	known     bool
+	reason    string
+}
 
 func NewPortProbe() PortProbe { return portProbe{} }
 func parsePorts(b []byte) (map[int][]model.Listener, error) {
@@ -58,75 +66,78 @@ func (portProbe) Observe(ctx context.Context, declared []model.Port, owned []mod
 	if len(declared) == 0 && len(owned) == 0 {
 		return nil
 	}
+	return projectListeners(ctx, scanListeners(ctx, nil), process.NewReader(), declared, owned)
+}
+
+func (portProbe) observeDeclared(ctx context.Context, declared []model.Port, owned []model.ProcessIdentity) []model.PortObservation {
+	if len(declared) == 0 {
+		return nil
+	}
+	return projectListeners(ctx, scanListeners(ctx, declared), process.NewReader(), declared, owned)
+}
+
+// Conflict checks use a fresh scan even when the observer shares dashboard data.
+func observeDeclaredPorts(ctx context.Context, probe PortProbe, declared []model.Port, owned []model.ProcessIdentity) []model.PortObservation {
+	if len(declared) == 0 {
+		return nil
+	}
+	if scoped, ok := probe.(interface {
+		observeDeclared(context.Context, []model.Port, []model.ProcessIdentity) []model.PortObservation
+	}); ok {
+		return scoped.observeDeclared(ctx, declared, owned)
+	}
+	return probe.Observe(ctx, declared, owned)
+}
+
+func scanListeners(ctx context.Context, declared []model.Port) listenerSnapshot {
 	// Full-system lsof scans on busy macOS hosts can exceed two seconds.
-	// Keep the scan bounded while still honoring an earlier caller deadline.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	args := []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"}
+	selection := "-iTCP"
+	if len(declared) > 0 {
+		unique := make(map[int]struct{}, len(declared))
+		for _, port := range declared {
+			unique[port.Number] = struct{}{}
+		}
+		// lsof limits the number of network address selectors to 100.
+		if len(unique) <= 100 {
+			numbers := make([]int, 0, len(unique))
+			for number := range unique {
+				numbers = append(numbers, number)
+			}
+			sort.Ints(numbers)
+			ports := make([]string, 0, len(numbers))
+			for _, number := range numbers {
+				ports = append(ports, strconv.Itoa(number))
+			}
+			selection += ":" + strings.Join(ports, ",")
+		}
+	}
+	args := []string{"-nP", selection, "-sTCP:LISTEN", "-Fpcn"}
 	if runtime.GOOS == "darwin" {
-		// Numeric TCP socket identity needs no filesystem path resolution. Avoid
-		// stat/readlink on every mounted filesystem (including remote mounts).
-		// -w suppresses the expected filesystem-only warnings from -b.
+		// Numeric socket identity does not need filesystem path resolution.
 		args = append(args, "-b", "-w")
 	}
-	b, e := exec.CommandContext(ctx, "lsof", args...).Output()
-	known := true
-	reason := ""
-	if e != nil {
-		var exit *exec.ExitError
-		if !errors.As(e, &exit) || len(exit.Stderr) > 0 || ctx.Err() != nil {
-			known = false
-			reason = e.Error()
-		}
+	data, err := exec.CommandContext(ctx, "lsof", args...).Output()
+	if ctx.Err() != nil {
+		return listenerSnapshot{reason: ctx.Err().Error()}
 	}
-	listeners, err := parsePorts(b)
 	if err != nil {
-		known = false
-		reason = err.Error()
-	}
-	ownedPids := map[int32]bool{}
-	reader := process.NewReader()
-	for _, id := range owned {
-		if p, e := reader.Read(ctx, id.PID); e == nil && p.Identity == id {
-			ownedPids[id.PID] = true
+		var exit *exec.ExitError
+		// lsof reports exit 1 when no descriptors match the selector.
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(exit.Stderr) > 0 {
+			return listenerSnapshot{reason: err.Error()}
 		}
 	}
-	ports := map[int]bool{}
-	for _, p := range declared {
-		ports[p.Number] = true
+	listeners, err := parsePorts(data)
+	if err != nil {
+		return listenerSnapshot{reason: err.Error()}
 	}
-	for n, ls := range listeners {
-		for _, l := range ls {
-			if ownedPids[l.PID] {
-				ports[n] = true
-			}
-		}
-	}
-	nums := []int{}
-	for n := range ports {
-		nums = append(nums, n)
-	}
-	sort.Ints(nums)
-	out := []model.PortObservation{}
-	for _, n := range nums {
-		p := model.PortObservation{Port: n, Status: "free", Listeners: listeners[n]}
-		if !known {
-			p.Status = "unknown"
-			p.Reason = reason
-		} else if len(p.Listeners) > 0 {
-			p.Status = "owned"
-			for _, l := range p.Listeners {
-				if !ownedPids[l.PID] {
-					p.Status = "external"
-				}
-			}
-		}
-		out = append(out, p)
-	}
-	return out
+	return listenerSnapshot{known: true, listeners: listeners}
 }
-func (portProbe) CheckStart(ctx context.Context, ports []model.Port) error {
-	for _, obs := range (portProbe{}).Observe(ctx, ports, nil) {
+
+func (p portProbe) CheckStart(ctx context.Context, ports []model.Port) error {
+	for _, obs := range p.observeDeclared(ctx, ports, nil) {
 		if obs.Status == "external" {
 			return fmt.Errorf("Port %d is held by an external process; confirm release before starting", obs.Port)
 		}

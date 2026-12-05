@@ -2,9 +2,6 @@ package observe
 
 import (
 	"context"
-	"errors"
-	"os/exec"
-	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -13,11 +10,6 @@ import (
 	"github.com/szhjia/stackharbor/internal/process"
 )
 
-type listenerSnapshot struct {
-	listeners map[int][]model.Listener
-	known     bool
-	reason    string
-}
 type sharedPortProbe struct {
 	base     PortProbe
 	ttl      func() time.Duration
@@ -38,35 +30,18 @@ func NewSharedPortProbe(base PortProbe, ttl func() time.Duration) PortProbe {
 	}
 	probe := &sharedPortProbe{base: base, ttl: ttl, reader: process.NewReader()}
 	if _, ok := base.(portProbe); ok {
-		probe.raw = scanSharedListeners
+		probe.raw = func(ctx context.Context) listenerSnapshot {
+			return scanListeners(ctx, nil)
+		}
 	}
 	return probe
 }
-func scanSharedListeners(ctx context.Context) listenerSnapshot {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	args := []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"}
-	if runtime.GOOS == "darwin" {
-		args = append(args, "-b", "-w")
-	}
-	data, err := exec.CommandContext(ctx, "lsof", args...).Output()
-	result := listenerSnapshot{known: true}
-	if err != nil {
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) || len(exit.Stderr) > 0 || ctx.Err() != nil {
-			result.known = false
-			result.reason = err.Error()
-		}
-	}
-	result.listeners, err = parsePorts(data)
-	if err != nil {
-		result.known = false
-		result.reason = err.Error()
-	}
-	return result
-}
+
 func (p *sharedPortProbe) load(ctx context.Context) listenerSnapshot {
 	for {
+		if err := ctx.Err(); err != nil {
+			return listenerSnapshot{reason: err.Error()}
+		}
 		p.mu.Lock()
 		if !p.at.IsZero() && time.Since(p.at) < p.ttl() {
 			result := p.snapshot
@@ -87,8 +62,10 @@ func (p *sharedPortProbe) load(ctx context.Context) listenerSnapshot {
 		p.mu.Unlock()
 		result := p.raw(ctx)
 		p.mu.Lock()
-		p.snapshot = result
-		p.at = time.Now()
+		if result.known && ctx.Err() == nil {
+			p.snapshot = result
+			p.at = time.Now()
+		}
 		p.pending = nil
 		close(wait)
 		p.mu.Unlock()
@@ -102,10 +79,17 @@ func (p *sharedPortProbe) Observe(ctx context.Context, declared []model.Port, ow
 	if len(declared) == 0 && len(owned) == 0 {
 		return nil
 	}
-	snapshot := p.load(ctx)
+	return projectListeners(ctx, p.load(ctx), p.reader, declared, owned)
+}
+
+func (p *sharedPortProbe) observeDeclared(ctx context.Context, declared []model.Port, owned []model.ProcessIdentity) []model.PortObservation {
+	return observeDeclaredPorts(ctx, p.base, declared, owned)
+}
+
+func projectListeners(ctx context.Context, snapshot listenerSnapshot, reader process.Reader, declared []model.Port, owned []model.ProcessIdentity) []model.PortObservation {
 	ownedPIDs := map[int32]bool{}
 	for _, id := range owned {
-		if info, err := process.ReadIdentity(ctx, p.reader, id.PID); err == nil && info.Identity == id {
+		if info, err := process.ReadIdentity(ctx, reader, id.PID); err == nil && info.Identity == id {
 			ownedPIDs[id.PID] = true
 		}
 	}

@@ -22,7 +22,7 @@ func FindConflicts(ctx context.Context, probe PortProbe, reader process.Reader, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for _, p := range probe.Observe(ctx, ports, owned) {
+	for _, p := range observeDeclaredPorts(ctx, probe, ports, owned) {
 		if !declared[p.Port] {
 			continue
 		}
