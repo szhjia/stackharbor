@@ -3,7 +3,6 @@ package sessionhost
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -327,10 +326,10 @@ func remoteSnapshot(w model.Workspace, snapshot control.Snapshot) model.Snapshot
 		project.Services = append(project.Services, service.Spec)
 		projects[node.ProjectID] = project
 	}
-	sort.Strings(projectOrder)
 	for _, id := range projectOrder {
 		out.Projects = append(out.Projects, projects[id])
 	}
+	out.Projects = w.DisplayProjects(out.Projects)
 	for _, container := range snapshot.Containers {
 		docker := model.DockerSnapshot{EndpointIdentity: container.EndpointIdentity, ID: container.ID, Service: container.ServiceID, Name: container.Name, Image: container.Image, State: container.State, Health: container.Health, Reason: container.Reason, Metric: remoteMetric(container.Metric), MetricError: container.MetricError}
 		ports := []string{}

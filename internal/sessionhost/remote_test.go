@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -96,6 +97,35 @@ func TestRemoteObservationMetadataSurvivesChangedOrMissingLocalFiles(t *testing.
 	}
 	if !w.Services()[0].InAllActions() {
 		t.Fatal("projection mutated local workspace")
+	}
+}
+
+func TestRemoteSidebarUsesRegistrationOrderWithoutChangingEngineNodes(t *testing.T) {
+	w := model.Workspace{
+		Projects:          []model.Project{{ID: "admin"}, {ID: "backend"}, {ID: "local-only"}},
+		RegistrationOrder: []string{"backend", "local-only", "admin"},
+	}
+	snapshot := control.Snapshot{Nodes: []control.Node{
+		{ID: "old-z/dev", ProjectID: "old-z"},
+		{ID: "admin/dev", ProjectID: "admin", DependsOn: []string{"backend/api"}},
+		{ID: "old-a/dev", ProjectID: "old-a"},
+		{ID: "backend/api", ProjectID: "backend"},
+	}}
+	out := remoteSnapshot(w, snapshot)
+	var got []string
+	for _, p := range out.Projects {
+		got = append(got, p.ID)
+	}
+	if !slices.Equal(got, []string{"backend", "admin", "old-z", "old-a"}) {
+		t.Fatalf("project order: %v", got)
+	}
+	for i, service := range out.Services {
+		if string(service.Spec.ID) != snapshot.Nodes[i].ID {
+			t.Fatalf("engine node order changed: %+v", out.Services)
+		}
+	}
+	if !slices.Equal(out.Services[1].Spec.DependsOn, []model.ServiceID{"backend/api"}) {
+		t.Fatalf("engine dependencies changed: %+v", out.Services[1])
 	}
 }
 

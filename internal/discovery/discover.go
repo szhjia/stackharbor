@@ -96,6 +96,7 @@ func Discover(ctx context.Context, opts Options) model.Workspace {
 		}
 		paths = append(paths, p)
 	}
+	explicit := len(paths)
 	dirs := []string{}
 	if cfg.Discover {
 		var ds []model.Diagnostic
@@ -106,7 +107,7 @@ func Discover(ctx context.Context, opts Options) model.Workspace {
 	ids := map[string]bool{}
 	registered := map[string]bool{}
 	count := len(w.Services())
-	sort.Strings(paths)
+	sort.Strings(paths[explicit:])
 	for _, p := range paths {
 		real, e := filepath.EvalSymlinks(p)
 		if e != nil {
@@ -161,6 +162,7 @@ func Discover(ctx context.Context, opts Options) model.Workspace {
 			break
 		}
 		w.Projects = append(w.Projects, project)
+		w.RegistrationOrder = append(w.RegistrationOrder, project.ID)
 		for _, s := range project.Services {
 			registered[s.Cwd] = true
 		}

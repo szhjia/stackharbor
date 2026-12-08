@@ -229,6 +229,39 @@ func TestPTYDashboardConfirmationListsApplicationPaths(t *testing.T) {
 		t.Fatal("confirmation fixture did not exit")
 	}
 }
+
+func TestPTYSidebarFollowsExplicitRegistrationOrder(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"alpha", "zulu", "middle"} {
+		dir := filepath.Join(root, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		doc := fmt.Sprintf("version: 2\nproject: {id: %s, name: Sidebar-%s}\nservices:\n  dev: {run: {command: [echo, hi]}}\n", name, name)
+		if err := os.WriteFile(filepath.Join(dir, "stackharbor.yaml"), []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workspace := "version: 2\nroot: .\ndiscover: false\nregistrations: [zulu/stackharbor.yaml, middle/stackharbor.yaml, alpha/stackharbor.yaml]\n"
+	if err := os.WriteFile(filepath.Join(root, "stackharbor.workspace.yaml"), []byte(workspace), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd, master, _, c, _ := terminalFixtureAtRoot(t, false, root, "")
+	wait(t, func() bool { return strings.Contains(c.text(), "Sidebar-alpha") })
+	screen := c.text()
+	first := strings.Index(screen, "Sidebar-zulu")
+	second := strings.Index(screen, "Sidebar-middle")
+	third := strings.Index(screen, "Sidebar-alpha")
+	if first < 0 || second <= first || third <= second {
+		t.Fatalf("unexpected sidebar order: %d, %d, %d", first, second, third)
+	}
+	if _, err := master.Write([]byte("q")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
 func TestPTYQuitStopsFixtureAndRestoresTerminal(t *testing.T) {
 	cmd, master, _, c, pidfile := terminalFixture(t)
 	if _, e := os.Stat(pidfile); e == nil {

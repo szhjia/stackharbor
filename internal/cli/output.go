@@ -77,7 +77,7 @@ func WriteDiscovery(out io.Writer, w model.Workspace, jsonMode bool) error {
 		}{1, w.Root, ps, w.Candidates, w.Diagnostics})
 	}
 	fmt.Fprintln(out, "Root:", w.Root)
-	for _, p := range w.Projects {
+	for _, p := range w.DisplayProjects(w.Projects) {
 		fmt.Fprintf(out, "%s · %s (%d services)\n", p.ID, p.Name, len(p.Services))
 	}
 	for _, c := range w.Candidates {

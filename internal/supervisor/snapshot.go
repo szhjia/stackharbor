@@ -9,6 +9,7 @@ func (s *Session) Snapshot() model.Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := model.Snapshot{ObservedAt: s.observedAt, Docker: s.dockerRows, LegacyDocker: s.legacyDockerRows, DockerFile: s.docker.File, DockerError: s.dockerError, Root: s.workspace.Root, Projects: s.workspace.Projects, Candidates: s.workspace.Candidates, Diagnostics: s.workspace.Diagnostics, Tool: s.tool, Events: s.events}
+	out.Projects = s.workspace.DisplayProjects(out.Projects)
 	if len(s.resources) > 0 {
 		for _, n := range s.workspace.Services() {
 			if n.Resource != nil {

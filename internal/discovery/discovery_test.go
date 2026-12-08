@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,32 @@ func TestExplicitImportDeduplicatesRealpath(t *testing.T) {
 	w := Discover(context.Background(), Options{Root: r, WorkspaceFile: wf})
 	if len(w.Projects) != 1 || w.Invalid() {
 		t.Fatal(w)
+	}
+}
+
+func TestDisplayOrderPreservesExplicitRegistrationsBeforeDiscoveredProjects(t *testing.T) {
+	r := t.TempDir()
+	write(t, r, "z-first/stackharbor.yaml", registration("second-id"))
+	write(t, r, "a-second/stackharbor.yaml", registration("third-id"))
+	write(t, r, "m-auto/stackharbor.yaml", registration("first-id"))
+	write(t, r, "n-auto/stackharbor.yaml", registration("alpha-id"))
+	write(t, r, "stackharbor.workspace.yaml", "version: 2\nroot: .\ndiscover: true\nregistrations: [z-first/stackharbor.yaml, a-second/stackharbor.yaml, a-second/../z-first/stackharbor.yaml]\n")
+	w := Discover(context.Background(), Options{Root: r})
+	if w.Invalid() {
+		t.Fatal(w.Diagnostics)
+	}
+	var got, raw []string
+	for _, p := range w.DisplayProjects(w.Projects) {
+		got = append(got, p.ID)
+	}
+	for _, p := range w.Projects {
+		raw = append(raw, p.ID)
+	}
+	if !slices.Equal(got, []string{"second-id", "third-id", "first-id", "alpha-id"}) {
+		t.Fatalf("display order: %v", got)
+	}
+	if !slices.Equal(raw, []string{"alpha-id", "first-id", "second-id", "third-id"}) {
+		t.Fatalf("underlying project order changed: %v", raw)
 	}
 }
 func TestUnknownManifestAndScanLimit(t *testing.T) {

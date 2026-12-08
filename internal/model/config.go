@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"time"
+)
 
 type ServiceID string
 type Requirement struct {
@@ -106,13 +110,31 @@ type Candidate struct {
 	NeedsInput          []string
 }
 type Workspace struct {
-	InputFiles    []string
-	Version       int
-	Root          string
-	WorkspaceFile string `json:"-"`
-	Projects      []Project
-	Candidates    []Candidate
-	Diagnostics   []Diagnostic
+	InputFiles        []string
+	Version           int
+	Root              string
+	WorkspaceFile     string `json:"-"`
+	Projects          []Project
+	Candidates        []Candidate
+	Diagnostics       []Diagnostic
+	RegistrationOrder []string `json:"-"`
+}
+
+// DisplayProjects applies registration order without changing the graph order.
+// Projects without a registration keep their original relative order.
+func (w Workspace) DisplayProjects(projects []Project) []Project {
+	if len(w.RegistrationOrder) == 0 {
+		return projects
+	}
+	rank := make(map[string]int, len(w.RegistrationOrder))
+	for i, id := range w.RegistrationOrder {
+		rank[id] = i - len(w.RegistrationOrder)
+	}
+	ordered := slices.Clone(projects)
+	slices.SortStableFunc(ordered, func(a, b Project) int {
+		return cmp.Compare(rank[a.ID], rank[b.ID])
+	})
+	return ordered
 }
 
 func (w Workspace) Services() []Service {
