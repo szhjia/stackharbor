@@ -6,6 +6,25 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-10
+
+### Fixed
+
+- Keep desktop settings available when a CLI update is waiting for active
+  workspaces to stop. Review and retry installation repairs in a dialog.
+- Automatically back up and repair a previously managed CLI link that points
+  to another verified StackHarbor cache entry. External files still require
+  explicit approval before migration.
+- Disable edge rubber banding in the macOS desktop WebView.
+- Preserve workspace registration order in the CLI and isolate port checks
+  before starting services from dashboard scans.
+- Show a success notification after an application operation completes.
+
+### Upgrade notes
+
+- Stop active workspaces through StackHarbor before switching the macOS engine.
+  Open **Settings → Repair integrations** to install the matching CLI.
+
 ## [0.10.0] - 2026-11-29
 
 ### Added
@@ -466,7 +485,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/szhjia/stackharbor/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/szhjia/stackharbor/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/szhjia/stackharbor/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/szhjia/stackharbor/compare/v0.9.1...v0.9.2
