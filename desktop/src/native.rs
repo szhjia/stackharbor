@@ -3,6 +3,7 @@ use crate::{
     install::{self, Layout, SetupStatus},
     protocol::BUILD_VERSION,
 };
+use objc2::{msg_send, runtime::AnyObject, sel};
 use std::{
     collections::HashMap,
     net::Shutdown,
@@ -26,6 +27,7 @@ struct Smoke {
     phase: String,
     background: AtomicBool,
     autostart: AtomicBool,
+    rubber_banding_disabled: AtomicBool,
 }
 #[cfg(debug_assertions)]
 static SMOKE: std::sync::OnceLock<Smoke> = std::sync::OnceLock::new();
@@ -65,7 +67,7 @@ fn configure_smoke() -> Result<(), String> {
         .filter(|p| {
             matches!(
                 *p,
-                "install" | "recover" | "restart" | "repair" | "uninstall"
+                "install" | "recover" | "restart" | "repair-cli" | "repair" | "uninstall"
             )
         })
         .ok_or("Invalid smoke phase")?;
@@ -76,6 +78,7 @@ fn configure_smoke() -> Result<(), String> {
             phase: phase.into(),
             background: AtomicBool::new(phase != "install"),
             autostart: AtomicBool::new(false),
+            rubber_banding_disabled: AtomicBool::new(false),
         })
         .map_err(|_| "Smoke already configured".to_string())
 }
@@ -121,6 +124,10 @@ fn desktop_smoke_complete(
         .get()
         .filter(|s| s.token == token)
         .ok_or("Smoke completion is unavailable")?;
+    if !fixture.rubber_banding_disabled.load(Ordering::Acquire) {
+        result["ok"] = false.into();
+        result["error"] = "Native WKWebView edge rubber banding was not disabled".into();
+    }
     let mut namespaces = app
         .state::<Native>()
         .namespaces
@@ -480,7 +487,7 @@ fn open(app: &tauri::AppHandle, namespace: String) -> Result<(), String> {
         }
         initialization
     };
-    WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title("StackHarbor")
         .inner_size(1180.0, 800.0)
         .min_inner_size(720.0, 480.0)
@@ -498,6 +505,25 @@ fn open(app: &tauri::AppHandle, namespace: String) -> Result<(), String> {
             tauri::webview::NewWindowResponse::Deny
         })
         .build()
+        .map_err(|e| e.to_string())?;
+    window
+        .with_webview(|webview| {
+            // Tauri exposes the WKWebView on the main thread. WebKit's macOS
+            // selector takes a bitmask of the edges allowed to rubber-band.
+            let webview = unsafe { &*webview.inner().cast::<AnyObject>() };
+            let supported: bool =
+                unsafe { msg_send![webview, respondsToSelector: sel!(_setRubberBandingEnabled:)] };
+            if supported {
+                let _: () = unsafe { msg_send![webview, _setRubberBandingEnabled: 0usize] };
+                #[cfg(debug_assertions)]
+                if let Some(fixture) = SMOKE.get() {
+                    let edges: usize = unsafe { msg_send![webview, _rubberBandingEnabled] };
+                    fixture
+                        .rubber_banding_disabled
+                        .store(edges == 0, Ordering::Release);
+                }
+            }
+        })
         .map_err(|e| e.to_string())?;
     // Default close destroys the WebView. Tray stays alive; no project or engine
     // lifecycle command is issued by window close, application exit or Cmd-Q.

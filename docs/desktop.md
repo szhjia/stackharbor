@@ -39,6 +39,10 @@ missing recorded integrations whose contents can be verified against the current
 bundle. This covers the matching signed CLI cache, managed CLI and skill paths,
 and eligible shell profiles created by the app. Settings shows the restored paths.
 Existing files with different contents remain available for explicit repair.
+Open **Settings → Repair integrations** to review issues and install the matching
+CLI. Repair backs up and replaces a previously managed CLI link that points to
+another verified version in the StackHarbor cache. Unmanaged entries still
+require explicit permission to back up and migrate.
 
 The bundle ID is `com.xahacktech.stackharbor`. The user LaunchAgent label is
 `com.xahacktech.stackharbor.engine`, registered through SMAppService without sudo

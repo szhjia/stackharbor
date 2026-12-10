@@ -38,6 +38,9 @@ export interface PathTargets {
 }
 export interface SetupStatus {
   complete: boolean;
+  can_open?: boolean;
+  cli_update_pending?: boolean;
+  upgrade_blocked?: boolean;
   version: string;
   bundle_id: string;
   installed_path: string;

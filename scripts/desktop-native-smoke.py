@@ -114,7 +114,7 @@ def main():
             if engine.poll() is not None or time.monotonic() > deadline:
                 raise AssertionError('isolated engine readiness failed: ' + result.stderr)
             time.sleep(0.05)
-        for phase in ['install', 'recover', 'restart', 'repair', 'uninstall']:
+        for phase in ['install', 'recover', 'restart', 'repair-cli', 'repair', 'uninstall']:
             config = root / 'smoke.json'
             config.write_text(json.dumps({'token': secrets.token_hex(32), 'phase': phase}))
             config.chmod(0o600)
@@ -186,6 +186,20 @@ def main():
                     alias.symlink_to(external_skill)
             elif phase == 'restart':
                 assert install_manifest.read_bytes() == manifest_before_restart, 'checking status changed recorded ownership'
+                alternate_cli = root / 'alternate-cli'
+                shutil.copy2(cached_cli, alternate_cli)
+                run(['/usr/bin/codesign', '--force', '--sign', '-', '--identifier', 'stackharbor.fixture.alternate', str(alternate_cli)])
+                alternate_digest = hashlib.sha256(alternate_cli.read_bytes()).hexdigest()
+                displaced_cli = cached_cli.parent.parent / f'0.0.0-{alternate_digest}' / 'stackharbor'
+                displaced_cli.parent.mkdir(mode=0o700)
+                alternate_cli.rename(displaced_cli)
+                original_cli.unlink()
+                original_cli.symlink_to(displaced_cli)
+            elif phase == 'repair-cli':
+                manifest = json.loads(install_manifest.read_text())
+                assert original_cli.readlink() == cached_cli, 'managed CLI drift was not repaired'
+                assert Path(manifest['artifacts']['cli']['backup']).readlink() == displaced_cli, 'replaced link was not backed up'
+                assert engine.poll() is None, 'link-only repair stopped the engine'
                 claude_skill.unlink()
                 claude_skill.write_text('fixture user-owned skill entry\n')
             elif phase == 'repair':
@@ -212,8 +226,9 @@ def main():
         assert bash_profile.read_text() == original_profile + user_profile_edit
         assert bash_profile_state(home) == 'switched untouched\noriginal'
         backups = home / 'Library/Application Support/com.xahacktech.stackharbor/backups'
-        assert any(path.is_file() and path.read_text() == 'fixture user-owned CLI\n' for path in backups.iterdir()), 'migration backup was lost'
-        assert any(path.is_file() and path.read_text() == 'fixture user-owned skill entry\n' for path in backups.iterdir()), 'skill conflict backup was lost'
+        regular_backups = [path for path in backups.iterdir() if not path.is_symlink() and path.is_file()]
+        assert any(path.read_bytes() == b'fixture user-owned CLI\n' for path in regular_backups), 'migration backup was lost'
+        assert any(path.read_bytes() == b'fixture user-owned skill entry\n' for path in regular_backups), 'skill conflict backup was lost'
         assert record.read_text() == '# fixture project must remain unchanged\n', 'project files were changed'
         assert not list(root.glob('recovery-*/unexpected-start')), 'startup recovery launched a project command'
         engine.wait(timeout=10)

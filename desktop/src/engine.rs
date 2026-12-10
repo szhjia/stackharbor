@@ -511,17 +511,28 @@ impl Engine {
     ) -> Result<Response, String> {
         request_stream(connect(endpoint)?, method, path, None, None)?.finish()
     }
+    pub fn has_active_work(endpoint: &Endpoint) -> Result<bool, String> {
+        let identity = Self::existing_request(endpoint, "GET", "/engine/v1/identity")?;
+        let value: serde_json::Value =
+            serde_json::from_str(&identity.body).map_err(|e| e.to_string())?;
+        let data = value.get("data").unwrap_or(&value);
+        match (
+            identity.status,
+            data["active_processes"].as_u64(),
+            data["operations_running"].as_u64(),
+        ) {
+            (200, Some(processes), Some(operations)) => Ok(processes > 0 || operations > 0),
+            _ => Err("Could not verify that the background engine is idle".into()),
+        }
+    }
+
+    pub const BUSY_SHUTDOWN: &'static str =
+        "Stop all running projects and operations before upgrading or uninstalling. Existing projects and cached clients were preserved.";
+
     pub fn idle_shutdown() -> Result<(), String> {
         if let Some(endpoint) = Self::existing()? {
-            let identity = Self::existing_request(&endpoint, "GET", "/engine/v1/identity")?;
-            let value: serde_json::Value =
-                serde_json::from_str(&identity.body).map_err(|e| e.to_string())?;
-            let data = value.get("data").unwrap_or(&value);
-            if identity.status != 200
-                || data["active_processes"].as_u64() != Some(0)
-                || data["operations_running"].as_u64() != Some(0)
-            {
-                return Err("Stop all running projects and operations before upgrading or uninstalling. Existing projects and cached clients were preserved.".into());
+            if Self::has_active_work(&endpoint)? {
+                return Err(Self::BUSY_SHUTDOWN.into());
             }
             let response = Self::existing_request(&endpoint, "POST", "/engine/v1/shutdown")?;
             if response.status >= 300 {

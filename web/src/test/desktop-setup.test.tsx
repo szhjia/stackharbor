@@ -290,6 +290,40 @@ it("cancels repair without writing system integrations", async () => {
   expect(setup).not.toHaveBeenCalled();
 });
 
+it("keeps the console accessible and waits for both repair blockers to clear", async () => {
+  const conflict = { path: initial.cli_path, reason: "User-owned executable" };
+  const pending = { ...completed, complete: false, can_open: true, cli_update_pending: true, upgrade_blocked: true, conflicts: [conflict] };
+  vi.mocked(desktop.status).mockResolvedValue(pending);
+  const setup = vi.spyOn(desktop, "setup").mockResolvedValue(completed);
+  const user = userEvent.setup();
+  render(<DesktopGate><DesktopSettings /><button>Workspaces</button></DesktopGate>);
+  const trigger = await screen.findByRole("button", { name: "Repair integrations" });
+  expect(screen.getByRole("button", { name: "Workspaces" })).toBeVisible();
+  expect(screen.queryByText("User-owned executable")).not.toBeInTheDocument();
+  await user.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Repair desktop integrations" });
+  expect(within(dialog).getByText(/User-owned executable/)).toBeVisible();
+  expect(within(dialog).getByText("CLI update is waiting for running projects")).toBeVisible();
+  const migration = await within(dialog).findByRole("checkbox", { name: /Back up and migrate/ });
+  await user.click(migration);
+  const install = within(dialog).getByRole("button", { name: "Install and verify integrations" });
+  expect(install).toBeDisabled();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(setup).not.toHaveBeenCalled();
+
+  vi.mocked(desktop.status).mockResolvedValue({ ...pending, upgrade_blocked: false });
+  await user.click(trigger);
+  const reopened = await screen.findByRole("dialog", { name: "Repair desktop integrations" });
+  const retry = await within(reopened).findByRole("button", { name: "Install and verify integrations" });
+  expect(retry).toBeDisabled();
+  await user.click(within(reopened).getByRole("checkbox", { name: /Back up and migrate/ }));
+  await user.click(retry);
+  expect(setup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ migrateConflicts: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(screen.getByRole("button", { name: "Workspaces" })).toBeVisible();
+});
+
 it("refuses an incomplete localized agreement without substituting the other language", async () => {
   const incomplete = { ...agreement };
   Reflect.deleteProperty(incomplete, "text_zh_cn");

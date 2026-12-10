@@ -61,6 +61,9 @@ pub struct Conflict {
 #[derive(Serialize)]
 pub struct SetupStatus {
     complete: bool,
+    can_open: bool,
+    cli_update_pending: bool,
+    upgrade_blocked: bool,
     version: &'static str,
     bundle_id: &'static str,
     installed_path: String,
@@ -787,7 +790,7 @@ fn verify_binary(layout: &Layout, path: &Path) -> Result<(), String> {
     verified.insert(path.to_path_buf(), identity);
     Ok(())
 }
-fn cache(layout: &Layout, manifest: &mut Manifest) -> Result<PathBuf, String> {
+fn prepare_cache(layout: &Layout, manifest: &Manifest) -> Result<PathBuf, String> {
     let source = layout.bundled_binary();
     verify_binary(layout, &source)?;
     let bytes = fs::read(&source).map_err(|e| e.to_string())?;
@@ -806,11 +809,6 @@ fn cache(layout: &Layout, manifest: &mut Manifest) -> Result<PathBuf, String> {
         atomic_write(&destination, &bytes, 0o755)?;
     }
     verify_binary(layout, &destination)?;
-    if manifest.current.as_ref() != Some(&destination) {
-        manifest.previous = manifest.current.take();
-        manifest.current = Some(destination.clone());
-        layout.save(manifest)?;
-    }
     // Cache GC is intentionally conservative: all former clients remain usable
     // for live engine recovery until an explicit idle uninstall.
     Ok(destination)
@@ -966,6 +964,51 @@ fn required_integrations(layout: &Layout) -> impl Iterator<Item = (String, PathB
     .into_iter()
     .chain(compatibility(layout))
 }
+
+fn versioned_cli_path(layout: &Layout, path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "stackharbor")
+        && path.parent().is_some_and(|directory| {
+            directory.parent() == Some(layout.state.join("versions").as_path())
+                && directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.rsplit_once('-'))
+                    .is_some_and(|(version, digest)| {
+                        !version.is_empty()
+                            && digest.len() == 64
+                            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+        })
+}
+
+fn repairable_cli_target(layout: &Layout, manifest: &Manifest, path: &Path) -> Option<PathBuf> {
+    let recorded = manifest.artifacts.get("cli")?;
+    if path != layout.cli()
+        || recorded.path != path
+        || recorded.kind != "link"
+        || !versioned_cli_path(layout, Path::new(&recorded.fingerprint))
+        || existing_owned_parent(path).is_err()
+    {
+        return None;
+    }
+    let target = PathBuf::from(fingerprint(path, "link").ok()?);
+    if !versioned_cli_path(layout, &target)
+        || ![target.as_path(), target.parent()?]
+            .into_iter()
+            .all(|entry| {
+                fs::symlink_metadata(entry).is_ok_and(|st| {
+                    st.uid() == unsafe { libc::geteuid() } && st.mode() & 0o022 == 0
+                })
+            })
+        || verify_binary(layout, &target).is_err()
+    {
+        return None;
+    }
+    // This is evidence for safely backing up the link. Setup always installs
+    // the verified bundled CLI and never adopts the old link's target.
+    Some(target)
+}
+
 fn compatible_skill_paths(layout: &Layout, manifest: &Manifest) -> Vec<PathBuf> {
     let skill = layout.skill();
     if existing_owned_parent(&skill).is_err()
@@ -1004,6 +1047,7 @@ fn conflicts(layout: &Layout, manifest: &Manifest, compatible_skills: &[PathBuf]
                 .artifacts
                 .get(&key)
                 .is_some_and(|artifact| artifact.path == path && current_owned(artifact))
+            && (key != "cli" || repairable_cli_target(layout, manifest, &path).is_none())
         {
             found.push(Conflict { path: path.to_string_lossy().into_owned(), reason: "Existing entry is unowned or has been modified; explicit backed-up migration is required".into() });
         }
@@ -1140,19 +1184,47 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
     if background != "enabled" {
         issues.push(format!("Background engine status: {background}. Review System Settings > General > Login Items & Extensions."));
     }
-    match cached_path(layout, &manifest) {
-        Ok(current) if path_missing(current) => issues.push(integration_issue(current)),
-        Ok(current) => {
-            if let Err(error) = verify_binary(layout, current) {
+    let cached = cached_path(layout, &manifest).and_then(|current| {
+        if path_missing(current) {
+            return Err(integration_issue(current));
+        }
+        verify_binary(layout, current)?;
+        Ok(current)
+    });
+    if let Err(error) = &cached {
+        issues.push(if manifest.current.is_none() {
+            "Required cached command line program is not installed".into()
+        } else {
+            error.clone()
+        });
+    }
+    let cli_binary_changed = cached.as_ref().is_ok_and(|current| {
+        fs::read(layout.bundled_binary())
+            .is_ok_and(|bytes| cache_destination(layout, &bytes) != **current)
+    });
+    let cli_link_needs_repair = unverified.iter().any(|(key, path)| {
+        key == "cli" && repairable_cli_target(layout, &manifest, path).is_some()
+    });
+    let cli_update_pending = cli_binary_changed || cli_link_needs_repair;
+    let upgrade_blocked = if cli_binary_changed {
+        match crate::engine::Engine::existing().and_then(|engine| {
+            engine
+                .as_ref()
+                .map_or(Ok(false), crate::engine::Engine::has_active_work)
+        }) {
+            Ok(active) => active,
+            Err(error) => {
                 issues.push(error);
+                false
             }
         }
-        Err(_) if manifest.current.is_none() => {
-            issues.push("Required cached command line program is not installed".into());
-        }
-        Err(error) => issues.push(error),
-    }
+    } else {
+        false
+    };
     for (key, path) in &unverified {
+        if key == "cli" && cli_link_needs_repair {
+            continue;
+        }
         if (manifest.complete || manifest.artifacts.contains_key(key))
             && !found
                 .iter()
@@ -1175,9 +1247,17 @@ pub fn status(layout: &Layout) -> Result<SetupStatus, String> {
         complete: manifest.complete
             && manifest.installed_version == BUILD_VERSION
             && accepted
+            && !cli_update_pending
             && unverified.is_empty()
             && found.is_empty()
             && issues.is_empty(),
+        can_open: layout.installed()
+            && accepted
+            && !manifest.installed_version.is_empty()
+            && background == "enabled"
+            && cached.is_ok(),
+        cli_update_pending,
+        upgrade_blocked,
         version: BUILD_VERSION,
         bundle_id: BUNDLE_ID,
         installed_path: layout.bundle.to_string_lossy().into_owned(),
@@ -1324,13 +1404,18 @@ fn stage_artifact(
         let previous = manifest
             .artifacts
             .get(key)
-            .filter(|p| current_owned(p))
+            .filter(|p| p.path == artifact.path && p.kind == artifact.kind && current_owned(p))
             .cloned();
         artifact.previous_fingerprint = previous
             .as_ref()
             .and_then(|p| fingerprint(&p.path, &p.kind).ok());
         let exists = fs::symlink_metadata(&artifact.path).is_ok();
-        if exists && previous.is_none() && !migrate {
+        let repair_target = if exists && previous.is_none() && key == "cli" {
+            repairable_cli_target(layout, manifest, &artifact.path)
+        } else {
+            None
+        };
+        if exists && previous.is_none() && !migrate && repair_target.is_none() {
             return Err(format!(
                 "Unowned integration was preserved: {}",
                 artifact.path.display()
@@ -1364,6 +1449,11 @@ fn stage_artifact(
                     fs::remove_file(&artifact.path).map_err(|e| e.to_string())?;
                 }
             } else {
+                if repair_target.as_ref().is_some_and(|target| {
+                    fingerprint(&artifact.path, "link").ok().as_deref() != target.to_str()
+                }) {
+                    return Err("Integration changed during installation".into());
+                }
                 rename_exclusive(&artifact.path, artifact.backup.as_ref().unwrap())?;
             }
         }
@@ -1405,6 +1495,22 @@ pub fn setup(
     };
     let _lock = lock(layout)?;
     let mut manifest = layout.manifest()?;
+    let compatible_skills = compatible_skill_paths(layout, &manifest);
+    if !migrate && !conflicts(layout, &manifest, &compatible_skills).is_empty() {
+        return status(layout);
+    }
+    let cached = match prepare_cache(layout, &manifest) {
+        Ok(cached) => cached,
+        Err(error) => {
+            let mut status = status(layout)?;
+            status.complete = false;
+            if error != crate::engine::Engine::BUSY_SHUTDOWN || !status.upgrade_blocked {
+                status.issues.push(error);
+            }
+            return Ok(status);
+        }
+    };
+    let desired = desired(layout, &cached, previewed_targets.as_ref())?;
     manifest.agreement = AgreementState {
         version: AGREEMENT_VERSION.into(),
         hash: agreement.hash,
@@ -1413,17 +1519,11 @@ pub fn setup(
     manifest.accepted_at = now();
     manifest.complete = false;
     manifest.engine_registration_refresh = None;
+    if manifest.current.as_ref() != Some(&cached) {
+        manifest.previous = manifest.current.replace(cached);
+    }
     layout.save(&manifest)?;
     let result = (|| {
-        let cached = cache(layout, &mut manifest)?;
-        let desired = desired(layout, &cached, previewed_targets.as_ref())?;
-        let compatible_skills = compatible_skill_paths(layout, &manifest);
-        if !migrate {
-            let found = conflicts(layout, &manifest, &compatible_skills);
-            if !found.is_empty() {
-                return Err("Existing integrations require explicit backed-up migration".into());
-            }
-        }
         for (key, artifact) in desired {
             if bash == Some(key.as_str()) && bash_login_profile(layout)? != key {
                 return Err(PATH_TARGETS_CHANGED.into());
@@ -1821,6 +1921,63 @@ mod tests {
         assert!(setup(&layout, true, "wrong", false, false, None).is_err());
         layout.bundle = PathBuf::from("/Volumes/StackHarbor/StackHarbor.app");
         assert!(!layout.installed());
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+
+    #[test]
+    fn blocked_repair_preserves_completed_manifest_and_existing_cli() {
+        let layout = layout();
+        let _lock = lock(&layout).unwrap();
+        let manifest = Manifest {
+            installed_version: BUILD_VERSION.into(),
+            accepted_at: 1,
+            agreement: AgreementState {
+                version: AGREEMENT_VERSION.into(),
+                hash: agreement().hash,
+                accepted: true,
+            },
+            current: Some(layout.state.join("versions/old/stackharbor")),
+            complete: true,
+            ..Default::default()
+        };
+        layout.save(&manifest).unwrap();
+        owned_parent(&layout.cli()).unwrap();
+        let actual = layout.home.join("user-managed-cli");
+        symlink(&actual, layout.cli()).unwrap();
+        let before = fs::read(layout.state.join("install.json")).unwrap();
+        drop(_lock);
+
+        let result = setup(&layout, true, &agreement().hash, false, false, None).unwrap();
+        assert_eq!(result.conflicts.len(), 1);
+        assert_eq!(fs::read_link(layout.cli()).unwrap(), actual);
+        assert_eq!(fs::read(layout.state.join("install.json")).unwrap(), before);
+        fs::remove_dir_all(layout.home).unwrap();
+    }
+
+    #[test]
+    fn automatic_cli_repair_refuses_unverified_version_paths() {
+        let layout = layout();
+        let canonical = cache_destination(&layout, b"original-cli");
+        let mut manifest = Manifest::default();
+        manifest.artifacts.insert(
+            "cli".into(),
+            Artifact {
+                path: layout.cli(),
+                kind: "link".into(),
+                fingerprint: canonical.to_string_lossy().into_owned(),
+                applied: true,
+                ..Default::default()
+            },
+        );
+        owned_parent(&layout.cli()).unwrap();
+        let counterfeit = cache_destination(&layout, b"expected-content");
+        atomic_write(&counterfeit, b"different content", 0o755).unwrap();
+        for target in [layout.home.join("external-cli"), counterfeit] {
+            symlink(&target, layout.cli()).unwrap();
+            assert_eq!(conflicts(&layout, &manifest, &[]).len(), 1);
+            assert!(repairable_cli_target(&layout, &manifest, &layout.cli()).is_none());
+            fs::remove_file(layout.cli()).unwrap();
+        }
         fs::remove_dir_all(layout.home).unwrap();
     }
     #[test]

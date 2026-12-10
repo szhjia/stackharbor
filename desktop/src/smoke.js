@@ -72,10 +72,33 @@
       }
       check(integrationPaths().includes(status.cli_path) && integrationPaths().includes(status.skill_path), 'real-settings-show-native-integration-paths');
       check(document.querySelectorAll('.desktop-maintenance .desktop-actions button').length === 4, 'real-settings-show-native-maintenance-controls');
+    } else if (__SMOKE_PHASE__ === 'repair-cli') {
+      const status = await invoke('desktop_status');
+      check(status.can_open && !status.complete && status.cli_update_pending && !status.upgrade_blocked, 'managed-cli-drift-can-be-repaired-with-engine-running');
+      check(status.conflicts.length === 0 && status.issues.length === 0, 'verified-cache-link-does-not-ask-for-migration');
+      const repaired = await invoke('desktop_setup', {acceptAgreement: true, agreementHash: status.agreement.hash, autoStart: status.autostart.enabled, migrateConflicts: false, pathTargets: null});
+      check(repaired.complete && !repaired.cli_update_pending, 'managed-cli-restored-without-migration-checkbox');
+      check((await invoke('desktop_setup', {acceptAgreement: true, agreementHash: status.agreement.hash, autoStart: status.autostart.enabled, migrateConflicts: false, pathTargets: null})).complete, 'repeated-cli-repair-is-idempotent');
     } else if (__SMOKE_PHASE__ === 'repair') {
       const status = await invoke('desktop_status');
       check(!status.complete && status.conflicts.length === 1 && status.conflicts[0].path.endsWith('/.claude/skills/stackharbor'), 'changed-link-requires-explicit-migration');
+      check(status.can_open, 'installed-console-remains-accessible-with-conflict');
       check(status.path_targets?.bash.endsWith('/.bash_profile') && !status.path_blocks_written, 'new-bash-file-previewed');
+      const waitFor = async (query) => {
+        const deadline = performance.now() + 10000;
+        while (!query() && performance.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        return query();
+      };
+      const settings = await waitFor(() => document.querySelector('.sidebar-footer a[href="/settings"]'));
+      settings?.click();
+      const repair = await waitFor(() => document.querySelector('.desktop-maintenance [data-slot="dialog-trigger"]'));
+      repair?.click();
+      const dialog = await waitFor(() => document.querySelector('.desktop-repair-dialog[role="dialog"]'));
+      check(Boolean(dialog?.textContent.includes(status.conflicts[0].path)), 'real-repair-modal-shows-conflict');
+      dialog?.querySelector('.desktop-actions button:last-child')?.click();
+      check(await waitFor(() => document.querySelector('.desktop-repair-dialog[data-state="open"]') === null), 'real-repair-modal-dismissed');
       const options = {acceptAgreement: true, agreementHash: status.agreement.hash, autoStart: false, migrateConflicts: false, pathTargets: status.path_targets};
       const oldBash = status.path_targets.bash.slice(0, -'.bash_profile'.length) + '.profile';
       const stale = await invoke('desktop_setup', {...options, pathTargets: {...status.path_targets, bash: oldBash}}).catch(error => String(error));

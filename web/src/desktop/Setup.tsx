@@ -23,7 +23,7 @@ export function DesktopGate({ children }: { children: ReactNode }) {
   }
   useEffect(() => { if (isDesktop()) void reload(); }, []);
   if (!isDesktop()) return children;
-  if (status && ready(status)) return <DesktopContext.Provider value={{ status, update: setStatus }}>{children}</DesktopContext.Provider>;
+  if (status && (ready(status) || status.can_open)) return <DesktopContext.Provider value={{ status, update: setStatus }}>{children}</DesktopContext.Provider>;
   return <main className="desktop-setup-page">
     {status ? <SetupPanel status={status} statusError={error} onComplete={setStatus} onRefresh={reload} />
       : <Panel className="desktop-section"><h1>{t("StackHarbor desktop setup")}</h1>
@@ -33,13 +33,18 @@ export function DesktopGate({ children }: { children: ReactNode }) {
   </main>;
 }
 
-function StatusDetails({ status }: { status: SetupStatus }) {
+function StatusDetails({ status, summary = false, actions = false, showFacts = true }: {
+  status: SetupStatus;
+  summary?: boolean;
+  actions?: boolean;
+  showFacts?: boolean;
+}) {
   const { t } = usePreferences();
   const loginState = [...new Set([t(status.autostart.enabled ? "Enabled" : "Off"), desktopMessage(t, status.autostart.status)])].join(" · ");
   const needsApproval = ["requiresApproval", "requires_approval"].includes(status.background.status)
     || ["requiresApproval", "requires_approval"].includes(status.autostart.status);
   return <div className="desktop-status">
-    <dl className="desktop-facts">
+    {showFacts && <dl className="desktop-facts">
       <dt>{t("Application")}</dt><dd>{status.installed_path || t("Not installed in Applications")} · {status.version === "preview" ? t("Preview") : status.version}</dd>
       <dt>{t("Command line")}</dt><dd><code>{status.cli_path}</code></dd>
       <dt>{t("Agent skill")}</dt><dd><code>{status.skill_path}</code></dd>
@@ -47,22 +52,26 @@ function StatusDetails({ status }: { status: SetupStatus }) {
       <dt>{t("PATH in a login shell")}</dt><dd>{t("Verify in a new login shell with")} <code>command -v stackharbor</code>.</dd>
       <dt>{t("Background engine")}</dt><dd>{desktopMessage(t, status.background.status)}</dd>
       <dt>{t("Login startup")}</dt><dd>{loginState}</dd>
-    </dl>
+    </dl>}
     {status.restored_paths?.length ? <Notice title={t("Restored desktop integrations")}><ul>{status.restored_paths.map(path => <li key={path}><code>{path}</code></li>)}</ul></Notice> : null}
     {needsApproval ? <Notice title={t("Approval required")}><p>{t("Allow StackHarbor in System Settings → General → Login Items & Extensions, then check the status again.")}</p></Notice> : null}
     {["disabled", "not_registered", "notRegistered"].includes(status.background.status) ? <Notice title={t("Background engine unavailable")}><p>{t("Enable StackHarbor in System Settings → General → Login Items & Extensions. Use Repair integrations if registration is missing.")}</p></Notice> : null}
-    {status.conflicts.length ? <Notice title={t("Existing files require attention")} danger><ul>{status.conflicts.map((conflict) => <li key={conflict.path}><code>{conflict.path}</code>: {desktopMessage(t, conflict.reason)}</li>)}</ul><p>{t("Conflicting entries are preserved unless you explicitly choose backed-up migration below.")}</p></Notice> : null}
-    {status.issues.length ? <Notice title={t("Integration issues")} danger><ul>{status.issues.map((issue, i) => <li key={i}>{desktopMessage(t, issue)}</li>)}</ul></Notice> : null}
+    {summary ? (!status.complete ? <Notice title={t(status.cli_update_pending ? "CLI update available" : "Desktop integrations need attention")}><p>{t("Open Repair integrations to see what needs attention.")}</p></Notice> : null) : <>
+      {status.upgrade_blocked && <Notice title={t("CLI update is waiting for running projects")}><p>{t("Finish any pending operations and stop your projects before updating the CLI. You can close this dialog and return to your workspaces.")}</p></Notice>}
+      {status.conflicts.length ? <Notice title={t("Existing files require attention")} danger><ul>{status.conflicts.map((conflict) => <li key={conflict.path}><code>{conflict.path}</code>: {desktopMessage(t, conflict.reason)}</li>)}</ul>{actions && <p>{t("Conflicting entries are preserved unless you explicitly choose backed-up migration below.")}</p>}</Notice> : null}
+      {status.issues.length ? <Notice title={t("Integration issues")} danger><ul>{status.issues.map((issue, i) => <li key={i}>{desktopMessage(t, issue)}</li>)}</ul></Notice> : null}
+    </>}
   </div>;
 }
 
-export function SetupPanel({ status, onComplete, onRefresh, preview = false, onCancel, statusError }: {
+export function SetupPanel({ status, onComplete, onRefresh, preview = false, onCancel, statusError, checking = false }: {
   status: SetupStatus;
   onComplete: (status: SetupStatus) => void;
   onRefresh: () => void;
   preview?: boolean;
   onCancel?: () => void;
   statusError?: string;
+  checking?: boolean;
 }) {
   const { t, language } = usePreferences();
   const [agreement, setAgreement] = useState<DesktopAgreement>();
@@ -72,12 +81,17 @@ export function SetupPanel({ status, onComplete, onRefresh, preview = false, onC
   const [skillAccepted, setSkillAccepted] = useState(true);
   const [autoStart, setAutoStart] = useState(status.autostart.enabled);
   const [configurePath, setConfigurePath] = useState(true);
-  const [migrateConflicts, setMigrateConflicts] = useState(false);
+  const [approvedConflicts, setApprovedConflicts] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [needsInspection, setNeedsInspection] = useState(false);
   const pathTargets = configurePath ? status.path_targets : null;
   const pathPreviewReady = !configurePath || !!pathTargets;
+  const repair = !!onCancel;
+  const conflictKey = JSON.stringify(status.conflicts);
+  const migrateConflicts = status.conflicts.length > 0 && approvedConflicts === conflictKey;
+  const submitBlocked = checking || !!status.upgrade_blocked || (repair && (!!statusError || (status.conflicts.length > 0 && !migrateConflicts)));
+  const description = t("StackHarbor installs its command line and agent skill in your user account. Opening a workspace does not start its services.");
   useEffect(() => { setNeedsInspection(false); }, [status]);
   async function loadAgreement() {
     setError("");
@@ -91,7 +105,7 @@ export function SetupPanel({ status, onComplete, onRefresh, preview = false, onC
   }
   useEffect(() => { void loadAgreement(); }, [preview]);
   async function install() {
-    if (!agreement || !agreementAccepted || !cliAccepted || !skillAccepted || !pathPreviewReady || preview || busy || needsInspection) return;
+    if (!agreement || !agreementAccepted || !cliAccepted || !skillAccepted || !pathPreviewReady || preview || busy || needsInspection || submitBlocked) return;
     setBusy(true);
     setError("");
     const options: SetupOptions = { acceptAgreement: true, agreementHash: agreement.hash, autoStart, pathTargets, migrateConflicts };
@@ -99,11 +113,9 @@ export function SetupPanel({ status, onComplete, onRefresh, preview = false, onC
     catch (e) { setNeedsInspection(true); setError(errorText(e)); }
     finally { setBusy(false); }
   }
-  return <Panel className="desktop-section desktop-setup" aria-label={t("Desktop setup")}>
-    <div><h1>{t(status.complete ? "Repair desktop integrations" : "Set up StackHarbor")}</h1>
-      <p>{t("StackHarbor installs its command line and agent skill in your user account. Opening a workspace does not start its services.")}</p></div>
+  const fields = <>
     {preview ? <Notice title={t("Browser preview")}><p>{t("This page shows sample setup states. Installation and system actions are unavailable in a browser.")}</p></Notice> : null}
-    <StatusDetails status={status} />
+    <StatusDetails status={status} actions showFacts={!repair} />
     {statusError ? <Notice title={t("Status could not be refreshed")} danger><p>{desktopMessage(t, statusError)}</p><p>{t("The displayed status is the last verified result.")}</p></Notice> : null}
     {agreement ? <>
       <div className="desktop-check">
@@ -135,14 +147,27 @@ export function SetupPanel({ status, onComplete, onRefresh, preview = false, onC
             <p>{t("Refresh the setup status or clear the PATH option to continue.")}</p>
           </Notice>)}
       <label className="desktop-check"><input type="checkbox" checked={autoStart} disabled={busy} onChange={e => setAutoStart(e.target.checked)} />{t("Start StackHarbor at login (optional). Projects are never started automatically.")}</label>
-      {status.conflicts.length ? <label className="desktop-check"><input type="checkbox" checked={migrateConflicts} disabled={busy} onChange={e => setMigrateConflicts(e.target.checked)} />{t("Back up and migrate the conflicting entries listed above.")}</label> : null}
+      {status.conflicts.length ? <label className="desktop-check"><input type="checkbox" checked={migrateConflicts} disabled={busy || checking} onChange={e => setApprovedConflicts(e.target.checked ? conflictKey : undefined)} />{t("Back up and migrate the conflicting entries listed above.")}</label> : null}
     </> : <Button variant="outline" disabled={busy} onClick={() => void loadAgreement()}>{t("Load full agreement")}</Button>}
     {error ? <Notice title={t("Setup needs attention")} danger><p>{desktopMessage(t, error)} {t("Check the actual status before trying setup again.")}</p></Notice> : null}
-    <div className="desktop-actions">
-      <Button disabled={preview || busy || needsInspection || !agreement || !agreementAccepted || !cliAccepted || !skillAccepted || !pathPreviewReady} onClick={() => void install()}>{t(busy ? "Verifying integrations…" : "Install and verify integrations")}</Button>
-      <Button variant="outline" disabled={preview || busy} onClick={onRefresh}>{t("Check actual status")}</Button>
+  </>;
+  const actions = <div className="desktop-actions">
+      <Button disabled={preview || busy || needsInspection || !agreement || !agreementAccepted || !cliAccepted || !skillAccepted || !pathPreviewReady || submitBlocked} onClick={() => void install()}>{t(busy ? "Verifying integrations…" : "Install and verify integrations")}</Button>
+      <Button variant="outline" disabled={preview || busy || checking} onClick={onRefresh}>{t("Check actual status")}</Button>
       {onCancel ? <Button variant="ghost" disabled={busy} onClick={onCancel}>{t("Cancel repair")}</Button> : null}
-    </div>
+  </div>;
+  if (repair) return <DialogContent className="desktop-section desktop-repair-dialog" showCloseButton={false}
+    onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
+    onInteractOutside={event => event.preventDefault()}>
+    <DialogTitle>{t("Repair desktop integrations")}</DialogTitle>
+    <DialogDescription>{description}</DialogDescription>
+    <div className="desktop-repair-body">{fields}</div>
+    {actions}
+  </DialogContent>;
+  return <Panel className="desktop-section desktop-setup" aria-label={t("Desktop setup")}>
+    <div><h1>{t("Set up StackHarbor")}</h1><p>{description}</p></div>
+    {fields}
+    {actions}
   </Panel>;
 }
 
@@ -171,16 +196,22 @@ export function DesktopSettings() {
   return <section className="desktop-maintenance" aria-label={t("Desktop integrations")}>
     <h2>{t("Desktop integrations")}</h2>
     <Panel className="desktop-section">
-      <StatusDetails status={status} />
+      <StatusDetails status={status} summary />
       {error && !uninstall ? <Notice title={t("Desktop action needs attention")} danger><p>{desktopMessage(t, error)} {t("Check the actual status before repeating this action.")}</p></Notice> : null}
       <div className="desktop-actions">
-        <Button variant="outline" disabled={busy || needsInspection} onClick={() => setRepair(true)}>{t("Repair integrations")}</Button>
+        <Dialog open={repair} onOpenChange={open => {
+          setRepair(open);
+          if (open) void run(desktop.status, true);
+        }}>
+          <DialogTrigger asChild><Button variant="outline" disabled={busy || needsInspection}>{t("Repair integrations")}</Button></DialogTrigger>
+          {repair && <SetupPanel status={status} statusError={error} checking={busy} onComplete={next => { update(next); if (ready(next)) setRepair(false); }}
+            onRefresh={() => void run(desktop.status, true)} onCancel={() => setRepair(false)} />}
+        </Dialog>
         <Button variant="outline" disabled={busy || needsInspection} onClick={() => void run(() => desktop.autostart(!status.autostart.enabled))}>{t(status.autostart.enabled ? "Disable login startup" : "Enable login startup")}</Button>
         <Button variant="outline" disabled={busy} onClick={() => void run(desktop.status, true)}>{t("Check actual status")}</Button>
         <Button variant="outline" disabled={busy || needsInspection} onClick={() => setUninstall(true)}>{t("Uninstall integrations…")}</Button>
       </div>
     </Panel>
-    {repair ? <SetupPanel status={status} onComplete={next => { update(next); if (ready(next)) setRepair(false); }} onRefresh={() => void run(desktop.status, true)} onCancel={() => setRepair(false)} /> : null}
     {uninstall ? <Dialog open onOpenChange={open => { if (!open && !busy) setUninstall(false); }}><DialogContent showCloseButton={!busy}>
       <DialogTitle>{t("Remove StackHarbor integrations?")}</DialogTitle>
       <DialogDescription>{t("Stop your projects explicitly before uninstalling. This action removes only owned, unmodified CLI, skill and shell integrations. Your workspace YAML and user history are preserved.")}</DialogDescription>
