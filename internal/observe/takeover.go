@@ -74,6 +74,11 @@ func ReleaseConflicts(ctx context.Context, probe PortProbe, reader process.Reade
 	for _, t := range targets {
 		ports = append(ports, model.Port{Number: t.Port})
 	}
+	unreserve, err := control.ReservePorts(ctx, ports)
+	if err != nil {
+		return err
+	}
+	defer unreserve()
 	current, err := FindConflicts(ctx, probe, reader, ports, nil)
 	if err != nil {
 		return err

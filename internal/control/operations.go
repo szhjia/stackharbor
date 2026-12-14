@@ -78,6 +78,9 @@ func (c *Coordinator) Submit(ctx context.Context, req SubmitRequest) (Operation,
 	if p.request.Action != "close" && len(c.queue) >= maximumQueued {
 		return Operation{}, apiError("queue_full", "Operation queue is full")
 	}
+	if err := c.checkScopeLocked(p.state.Scope); err != nil {
+		return Operation{}, err
+	}
 	if c.opts.BeforeSubmit != nil {
 		if err := c.opts.BeforeSubmit(p.request); err != nil {
 			return Operation{}, err
@@ -164,6 +167,7 @@ func (c *Coordinator) Cancel(id string) error {
 			}
 		}
 		c.finishLocked(r, nil, context.Canceled)
+		c.signal()
 	} else if r.cancel != nil {
 		r.cancel()
 	}
@@ -203,93 +207,95 @@ func (c *Coordinator) Close(ctx context.Context) error {
 	return nil
 }
 func (c *Coordinator) work() {
-	for {
-		<-c.wake
+	for range c.wake {
 		for {
 			c.mu.Lock()
-			id := ""
-			closing := c.closing
-			if closing {
-				id = c.closeID
-			} else if len(c.queue) > 0 {
-				id = c.queue[0]
-				c.queue = c.queue[1:]
-			}
-			if id == "" {
+			r := c.nextLocked()
+			if r == nil {
 				c.mu.Unlock()
 				break
 			}
-			r := c.records[id]
-			if r.public.State != "queued" {
-				c.mu.Unlock()
-				if closing {
-					return
-				}
-				continue
-			}
-			ctx := c.ctx
-			var cancel context.CancelFunc
+			closing := c.closing
+			parent := c.ctx
 			if closing {
-				ctx, cancel = context.WithCancel(c.closeContext)
-			} else {
-				ctx, cancel = context.WithCancel(ctx)
+				parent = c.closeContext
 			}
+			ctx, cancel := context.WithCancel(parent)
 			r.cancel = cancel
 			r.public.State = "running"
 			r.public.UpdatedAt = c.opts.Now().UTC()
-			p := r.plan
-			c.mu.Unlock()
-			var results []TargetResult
-			var err error
-			if !closing {
-				err = c.validate(ctx, p)
-			}
-			if err == nil {
-				results, err = c.backend.Execute(ctx, p.request, p.state)
-			}
-			cancel()
-			if closing && c.opts.FinalizeClose != nil {
-				c.mu.Lock()
-				proposed := outcome(r.public, results, err, c.opts.Now().UTC())
-				c.mu.Unlock()
-				if finalizeErr := c.opts.FinalizeClose(c.closeContext, copyOperation(proposed)); finalizeErr != nil {
-					err = apiError("close_finalization_failed", finalizeErr.Error())
-					for i := range results {
-						results[i].State = "failed"
-						results[i].Error = apiError("close_finalization_failed", finalizeErr.Error())
-					}
-				}
-			}
-			c.mu.Lock()
-			finishedAt := c.opts.Now().UTC()
-			if closing && c.opts.CommitClose != nil {
-				proposed := outcome(r.public, completeTargetResults(r, results, err), err, finishedAt)
-				if commitErr := c.opts.CommitClose(c.closeContext, copyOperation(proposed)); commitErr != nil {
-					err = apiError("close_finalization_failed", errors.Join(err, commitErr).Error())
-					for i := range results {
-						results[i].State = "failed"
-						results[i].Error = apiError("close_finalization_failed", err.Error())
-					}
-					finishedAt = c.opts.Now().UTC()
-				}
-			}
-			c.finishLockedAt(r, results, err, finishedAt)
-			o := copyOperation(r.public)
-			if closing && o.Error != nil {
-				value := *o.Error
-				c.closeError = &value
-			}
+			c.running[r.public.ID] = r
 			c.mu.Unlock()
 			if closing {
-				close(c.closeDone)
-				c.closeContextCancel()
-				if c.opts.OnClosed != nil {
-					c.opts.OnClosed(o)
-				}
+				c.execute(ctx, cancel, r, true)
 				return
+			}
+			go c.execute(ctx, cancel, r, false)
+		}
+	}
+}
+
+func (c *Coordinator) execute(ctx context.Context, cancel context.CancelFunc, r *operationRecord, closing bool) {
+	p := r.plan
+	if p.state.Scope != nil && p.state.Scope.Kind == "start" {
+		ctx = context.WithValue(ctx, registeredKey{}, func() {
+			c.mu.Lock()
+			r.registered = true
+			c.mu.Unlock()
+			c.signal()
+		})
+	}
+	var results []TargetResult
+	var err error
+	if !closing {
+		err = c.validate(ctx, p)
+	}
+	if err == nil {
+		results, err = c.backend.Execute(ctx, p.request, p.state)
+	}
+	cancel()
+	if closing && c.opts.FinalizeClose != nil {
+		c.mu.Lock()
+		proposed := outcome(r.public, results, err, c.opts.Now().UTC())
+		c.mu.Unlock()
+		if finalizeErr := c.opts.FinalizeClose(c.closeContext, copyOperation(proposed)); finalizeErr != nil {
+			err = apiError("close_finalization_failed", finalizeErr.Error())
+			for i := range results {
+				results[i].State = "failed"
+				results[i].Error = apiError("close_finalization_failed", finalizeErr.Error())
 			}
 		}
 	}
+	c.mu.Lock()
+	finishedAt := c.opts.Now().UTC()
+	if closing && c.opts.CommitClose != nil {
+		proposed := outcome(r.public, completeTargetResults(r, results, err), err, finishedAt)
+		if commitErr := c.opts.CommitClose(c.closeContext, copyOperation(proposed)); commitErr != nil {
+			err = apiError("close_finalization_failed", errors.Join(err, commitErr).Error())
+			for i := range results {
+				results[i].State = "failed"
+				results[i].Error = apiError("close_finalization_failed", err.Error())
+			}
+			finishedAt = c.opts.Now().UTC()
+		}
+	}
+	delete(c.running, r.public.ID)
+	c.finishLockedAt(r, results, err, finishedAt)
+	o := copyOperation(r.public)
+	if closing && o.Error != nil {
+		value := *o.Error
+		c.closeError = &value
+	}
+	c.mu.Unlock()
+	if closing {
+		close(c.closeDone)
+		c.closeContextCancel()
+		if c.opts.OnClosed != nil {
+			c.opts.OnClosed(o)
+		}
+		return
+	}
+	c.signal()
 }
 func (c *Coordinator) finishLocked(r *operationRecord, results []TargetResult, err error) {
 	c.finishLockedAt(r, results, err, c.opts.Now().UTC())

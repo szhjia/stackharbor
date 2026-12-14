@@ -5,18 +5,36 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/szhjia/stackharbor/internal/model"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/szhjia/stackharbor/internal/model"
 )
 
 // AcquireResourceLocks uses one private per-user namespace across all workspace
 // cache directories. Files are retained: removing a flock inode breaks exclusion.
 func AcquireResourceLocks(ctx context.Context, namespace string, keys []string) (func(), error) {
+	return acquireResourceLocks(ctx, namespace, keys, true)
+}
+
+// ReservePorts closes the gap between preflight and the child actually
+// binding. Never wait behind another workspace's long-lived service.
+func ReservePorts(ctx context.Context, ports []model.Port) (func(), error) {
+	if len(ports) == 0 {
+		return func() {}, nil
+	}
+	keys := make([]string, 0, len(ports))
+	for _, p := range ports {
+		keys = append(keys, fmt.Sprintf("Port %d", p.Number))
+	}
+	return acquireResourceLocks(ctx, "tcp-port", keys, false)
+}
+
+func acquireResourceLocks(ctx context.Context, namespace string, keys []string, wait bool) (func(), error) {
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("stackharbor-resource-locks-%d", os.Getuid()))
 	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
 		return nil, err
@@ -83,6 +101,10 @@ func AcquireResourceLocks(ctx context.Context, namespace string, keys []string) 
 			if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 				release()
 				return nil, err
+			}
+			if !wait {
+				release()
+				return nil, apiError("operation_conflict", key+" is reserved by another StackHarbor service")
 			}
 			select {
 			case <-ctx.Done():

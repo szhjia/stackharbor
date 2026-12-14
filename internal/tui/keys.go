@@ -49,6 +49,15 @@ func (m Model) preview(action string, ids []model.ServiceID, docker []string, co
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		p, err := m.controller.(planningController).PlanAction(ctx, action, ids, docker)
+		if action == "stop" || action == "restart" {
+			for _, id := range p.Affected {
+				if !containsService(ids, string(id)) {
+					confirm = true
+					status = "Review affected services"
+					break
+				}
+			}
+		}
 		return previewMsg{plan: p, action: action, ids: ids, docker: docker, confirm: confirm, status: status, err: err}
 	}
 }
@@ -168,8 +177,7 @@ func (m Model) key(k string) (tea.Model, tea.Cmd) {
 		}
 		if k == "y" || k == "enter" {
 			m.confirm = false
-			m.busy = true
-			return m, m.command(m.action, m.pending)
+			return m.dispatch(m.action, m.pending)
 		}
 		if k == "n" {
 			m.confirm = false
@@ -359,6 +367,10 @@ func (m Model) key(k string) (tea.Model, tea.Cmd) {
 		if global {
 			action = "all-" + action
 		}
+		if reason := m.blockedAction(action, ids); reason != "" {
+			m.status = reason
+			return m, nil
+		}
 		affected := m.controller.Affected(ids)
 		if global || (action != "start" && len(affected) > 0) {
 			m.confirm = true
@@ -387,7 +399,7 @@ func (m Model) key(k string) (tea.Model, tea.Cmd) {
 		if _, ok := m.controller.(planningController); ok {
 			return m, m.preview(action, ids, nil, false, m.status)
 		}
-		return m, m.command(action, ids)
+		return m.dispatch(action, ids)
 	case "o":
 		if m.busy {
 			return m, nil
@@ -396,7 +408,7 @@ func (m Model) key(k string) (tea.Model, tea.Cmd) {
 			for _, v := range m.snapshot.Services {
 				if v.Spec.ID == id && v.Spec.Open != "" {
 					url := v.Spec.Open
-					return m, func() tea.Msg { return actionMsg{err: openURL(url)} }
+					return m, func() tea.Msg { return actionMsg{open: true, err: openURL(url)} }
 				}
 			}
 		}

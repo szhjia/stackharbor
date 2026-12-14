@@ -87,7 +87,11 @@ response was lost. CLI exit codes: 0 success, 1 runtime error, 2 invalid input o
 confirmation/conflict refusal, 3 unresolved/expired operation result. Each
 session retains up to 1000 terminal operations for at most 24 hours; queued and
 running operations remain available. The queue accepts at most 100 waiting
-operations. Logs are bounded and explicitly report cursor gaps.
+operations. Independent application operations can finish out of order.
+Concurrent starts share prerequisites. Repeating a direct start on an active
+launch returns `operation_conflict`. A scoped stop can interrupt a starting
+service after its launch is registered. A session close cancels and drains
+outstanding operations before cleanup. Logs are bounded and explicitly report cursor gaps.
 
 ## Browser gateway
 

@@ -13,12 +13,14 @@ import (
 	"github.com/szhjia/stackharbor/internal/process"
 	"github.com/szhjia/stackharbor/internal/runner"
 	"os"
-	"slices"
 	"sync"
 	"time"
 )
 
 type entry struct {
+	releasePorts                             func()
+	startUsers                               int
+	fromStopped                              bool
 	resourceInstances                        []string
 	resourceRunning                          bool
 	resourceMutation                         bool
@@ -45,10 +47,11 @@ type entry struct {
 	observed                                 []model.ProcessIdentity
 }
 type Session struct {
+	legacyStarts map[string]*legacyStart
 	// planMu keeps the Docker environment stable across a complete plan probe.
 	planMu                                  sync.RWMutex
 	observedAt                              time.Time
-	startMu                                 sync.Mutex
+	startMu                                 sync.RWMutex
 	mu                                      sync.Mutex
 	docker                                  *docker.Manager
 	resources                               map[model.ServiceID]*docker.Manager
@@ -216,122 +219,6 @@ func (s *Session) readyResult(e *entry, err error) {
 		close(e.ready)
 	}
 }
-func (s *Session) Start(ctx context.Context, ids []model.ServiceID) error {
-	for !s.startMu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	defer s.startMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := s.checkInputs(); err != nil {
-		return err
-	}
-	op := newOperationID()
-	created := map[model.ServiceID]uint64{}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return errors.New("Session closed")
-	}
-	for _, id := range ids {
-		if e, ok := s.entries[id]; !ok {
-			s.mu.Unlock()
-			return fmt.Errorf("Unknown service %s", id)
-		} else if e.state == "stopping" || (e.handle != nil && e.state == "failed") {
-			s.mu.Unlock()
-			return fmt.Errorf("%s has not fully stopped", id)
-		}
-	}
-	plan, err := s.graph.Plan(s.workspace, "start", ids)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	order := []model.ServiceID{}
-	for _, layer := range plan.OrderedLayers {
-		order = append(order, layer...)
-	}
-	s.record(model.Event{Time: time.Now(), Kind: "operation/start", OperationID: op, Message: fmt.Sprint(ids)})
-	for _, id := range order {
-		e := s.entries[id]
-		if e.state == "stopping" || (e.handle != nil && e.state == "failed") {
-			s.mu.Unlock()
-			return fmt.Errorf("%s has not fully stopped", id)
-		}
-	}
-	generations := map[model.ServiceID]uint64{}
-	wait := []chan struct{}{}
-	for _, id := range order {
-		e := s.entries[id]
-		if e.state == "stopped" || e.state == "failed" || e.state == "blocked" || e.state == "unknown" || e.state == "unavailable" || e.state == "unhealthy" || e.spec.Control == "observe" && e.state == "unready" || e.spec.Kind == "task" && e.state == "succeeded" || e.spec.Kind == "resource" && e.state == "available" {
-			e.gen++
-			e.operationID = op
-			e.attemptID = fmt.Sprintf("%s/%s/%d", op, id, e.gen)
-			e.writeStarted = false
-			e.state = "waiting"
-			e.reason = "Waiting for dependencies"
-			e.ready = make(chan struct{})
-			e.launched = make(chan struct{})
-			e.readyClosed = false
-			e.startSucceeded = false
-			e.startErr = nil
-			e.exit = nil
-			runctx, cancel := context.WithCancel(control.InheritResourceLocks(s.ctx, ctx))
-			e.cancel = cancel
-			gen := e.gen
-			created[id] = gen
-			s.workers.Add(1)
-			go s.launch(runctx, id, gen, slices.Contains(ids, id))
-		}
-		generations[id] = e.gen
-		if e.ready != nil {
-			wait = append(wait, e.ready)
-		}
-	}
-	s.mu.Unlock()
-	for _, done := range wait {
-		select {
-		case <-ctx.Done():
-			s.mu.Lock()
-			s.record(model.Event{Time: time.Now(), Kind: "operation/result", OperationID: op, Message: "canceled"})
-			for id, gen := range created {
-				e := s.entries[id]
-				if e.gen == gen && !e.startSucceeded && e.cancel != nil {
-					e.cancel()
-				}
-			}
-			s.mu.Unlock()
-			return ctx.Err()
-		case <-done:
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	errs := []error{}
-	for _, id := range order {
-		if e := s.entries[id]; e.gen != generations[id] {
-			errs = append(errs, fmt.Errorf("%s start cancelled by another action", id))
-			continue
-		}
-		if e := s.entries[id]; e.startErr != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", id, e.startErr))
-		}
-	}
-	result := "success"
-	if len(errs) > 0 {
-		result = "failed"
-		if len(errs) < len(order) {
-			result = "partial"
-		}
-	}
-	s.record(model.Event{Time: time.Now(), Kind: "operation/result", OperationID: op, Message: result})
-	return errors.Join(errs...)
-}
 func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, selected bool) {
 	defer s.workers.Done()
 	s.mu.Lock()
@@ -384,6 +271,10 @@ func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, se
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		fail(err)
+		return
+	}
 	if spec.Kind == "task" {
 		s.runTask(ctx, id, gen, spec, fail)
 		return
@@ -395,6 +286,10 @@ func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, se
 	case s.sem <- struct{}{}:
 	}
 	defer func() { <-s.sem }()
+	if err := ctx.Err(); err != nil {
+		fail(err)
+		return
+	}
 	s.mu.Lock()
 	if e.gen != gen {
 		s.mu.Unlock()
@@ -403,7 +298,7 @@ func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, se
 	e.state = "starting"
 	e.reason = ""
 	s.mu.Unlock()
-	if err := s.docker.Ensure(ctx, spec.DockerDependsOn); err != nil {
+	if err := s.ensureLegacy(ctx, spec.DockerDependsOn); err != nil {
 		fail(err)
 		return
 	}
@@ -421,8 +316,14 @@ func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, se
 		s.runObserved(ctx, id, gen, spec, fail)
 		return
 	}
+	releasePorts, err := control.ReservePorts(ctx, spec.Ports)
+	if err != nil {
+		fail(err)
+		return
+	}
 	if len(spec.Ports) > 0 {
 		if err := s.ports.CheckStart(ctx, spec.Ports); err != nil {
+			releasePorts()
 			fail(err)
 			return
 		}
@@ -431,10 +332,12 @@ func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, se
 		s.store.Append(logs.Entry{ServiceID: id, ProjectID: spec.ProjectID, Stream: stream, Text: Redact(spec, line)})
 	})
 	if err != nil {
+		releasePorts()
 		fail(err)
 		return
 	}
 	s.mu.Lock()
+	e.releasePorts = releasePorts
 	e.handle = h
 	stale := e.gen != gen
 	if !stale {
@@ -447,6 +350,16 @@ func (s *Session) launch(ctx context.Context, id model.ServiceID, gen uint64, se
 	s.workers.Add(1)
 	go s.watch(ctx, id, gen, h)
 }
+
+// Called with s.mu held only after the process tree is known to be gone.
+func (e *entry) clearHandle() {
+	e.handle = nil
+	if e.releasePorts != nil {
+		e.releasePorts()
+		e.releasePorts = nil
+	}
+}
+
 func (s *Session) watch(ctx context.Context, id model.ServiceID, gen uint64, h runner.Handle) {
 	defer s.workers.Done()
 	s.mu.Lock()
@@ -544,7 +457,7 @@ func (s *Session) watch(ctx context.Context, id model.ServiceID, gen uint64, h r
 				e.state = "failed"
 				e.reason = fmt.Sprintf("Root process exited (%d)", result.Code)
 				if len(h.Identities()) == 0 {
-					e.handle = nil
+					e.clearHandle()
 				}
 				s.readyResult(e, errors.New(e.reason))
 				s.event(id, "exit", e.reason)
@@ -580,7 +493,7 @@ func (s *Session) finishCanceledLaunch(id model.ServiceID, gen uint64, h runner.
 	e.state = "failed"
 	e.reason = "Startup canceled"
 	if result.Complete {
-		e.handle = nil
+		e.clearHandle()
 	} else {
 		e.reason = "Process tree shutdown incomplete after startup cancellation"
 	}
@@ -600,7 +513,7 @@ func (s *Session) affectedLocked(ids []model.ServiceID) []model.ServiceID {
 		if e.spec.Control == "observe" || e.spec.Resource != nil && e.spec.Resource.Control == "observe" {
 			continue
 		}
-		if e.handle != nil || e.state == "waiting" || e.state == "starting" || e.state == "stopping" || e.spec.Resource != nil && (e.state == "available" || e.resourceRunning) {
+		if e.handle != nil || activeTask(e.state) || e.spec.Resource != nil && (e.state == "available" || e.resourceRunning) {
 			out = append(out, id)
 		}
 	}
@@ -646,14 +559,23 @@ func (s *Session) stopOne(ctx context.Context, id model.ServiceID) error {
 		return err
 	}
 	s.mu.Lock()
-	node := s.entries[id]
-	if node != nil && node.spec.Kind == "resource" {
-		if node.cancel != nil {
-			node.cancel()
+	e := s.entries[id]
+	if e != nil && e.spec.Kind == "resource" {
+		if e.spec.Resource.Control == "observe" {
+			s.mu.Unlock()
+			return errors.New("Read-only resources cannot be stopped")
 		}
-		node.gen++
-		launched := node.launched
-		spec := node.spec
+		if e.cancel != nil {
+			e.cancel()
+		}
+		e.gen++
+		e.startUsers = 0
+		e.state = "stopping"
+		if e.ready != nil {
+			s.readyResult(e, context.Canceled)
+		}
+		launched := e.launched
+		spec := e.spec
 		s.mu.Unlock()
 		if launched != nil {
 			select {
@@ -663,9 +585,6 @@ func (s *Session) stopOne(ctx context.Context, id model.ServiceID) error {
 			}
 		}
 		r := spec.Resource
-		if r.Control == "observe" {
-			return errors.New("Read-only resources cannot be stopped")
-		}
 		m := s.resources[id]
 		keys, err := m.LockKeys(ctx, []string{r.Service})
 		if err != nil {
@@ -678,8 +597,8 @@ func (s *Session) stopOne(ctx context.Context, id model.ServiceID) error {
 		defer release()
 		ctx = locked
 		s.mu.Lock()
-		closing, expected := s.closed, append([]string(nil), node.resourceInstances...)
-		expectedKnown := node.resourceInstances != nil
+		closing, expected := s.closed, append([]string(nil), e.resourceInstances...)
+		expectedKnown := e.resourceInstances != nil
 		s.mu.Unlock()
 		if closing {
 			if !expectedKnown {
@@ -699,15 +618,12 @@ func (s *Session) stopOne(ctx context.Context, id model.ServiceID) error {
 		}
 		s.mu.Lock()
 		s.resourceDockerRevision++
-		node.state = "stopped"
-		node.resourceRunning = false
-		node.resourceMutation = false
+		e.state = "stopped"
+		e.resourceRunning = false
+		e.resourceMutation = false
 		s.mu.Unlock()
 		return nil
 	}
-	s.mu.Unlock()
-	s.mu.Lock()
-	e := s.entries[id]
 	if e == nil {
 		s.mu.Unlock()
 		return fmt.Errorf("Unknown service %s", id)
@@ -734,6 +650,7 @@ func (s *Session) stopOne(ctx context.Context, id model.ServiceID) error {
 	}()
 	uncertain := e.writeStarted && e.spec.Task != nil && e.spec.Task.Effect == "schema-write"
 	e.gen++
+	e.startUsers = 0
 	e.state = "stopping"
 	e.reason = "Stopping service"
 	if e.cancel != nil {
@@ -769,7 +686,7 @@ func (s *Session) stopOne(ctx context.Context, id model.ServiceID) error {
 		s.event(id, "error", e.reason)
 		return fmt.Errorf("%s: %s: %v", id, e.reason, result.Errors)
 	}
-	e.handle = nil
+	e.clearHandle()
 	e.state = "stopped"
 	e.reason = ""
 	if uncertain {
@@ -838,6 +755,14 @@ func (s *Session) Cleanup(ctx context.Context) error {
 // ReleaseLock finalizes ownership only after Cleanup completed.
 func (s *Session) ReleaseLock() error {
 	<-s.shutdownDone
+	s.mu.Lock()
+	for _, e := range s.entries {
+		if e.releasePorts != nil {
+			e.releasePorts()
+			e.releasePorts = nil
+		}
+	}
+	s.mu.Unlock()
 	return s.lock.Close()
 }
 func (s *Session) Shutdown(ctx context.Context) error {

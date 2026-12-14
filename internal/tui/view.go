@@ -205,6 +205,7 @@ func (m Model) footer() string {
 			items = append(items, shortcut{"s", "Start all"}, shortcut{"x", "Stop all"}, shortcut{"r", "Restart all"})
 		} else if m.selected > 0 && m.selected <= len(m.snapshot.Projects) {
 			active, canStart, open := false, false, false
+			pending := false
 			taskOnly := len(m.ids()) == 1
 			readonly := false
 			for _, v := range m.snapshot.Services {
@@ -218,6 +219,7 @@ func (m Model) footer() string {
 				if !containsService(ids, string(v.Spec.ID)) {
 					continue
 				}
+				pending = pending || m.activeAction(v.Spec.ID) != ""
 				if (v.State == "stopped" || v.State == "failed" || v.State == "blocked" || v.State == "unknown") && len(v.Owned) == 0 {
 					canStart = true
 				} else {
@@ -225,15 +227,15 @@ func (m Model) footer() string {
 				}
 				open = open || v.Spec.Open != ""
 			}
-			if taskOnly {
+			if taskOnly && !pending {
 				items = append(items, shortcut{"s", "Check/run"})
-			} else if canStart && !readonly {
+			} else if canStart && !readonly && !pending {
 				items = append(items, shortcut{"s", "Start"})
 			}
-			if active && !taskOnly && !readonly {
+			if (active || pending) && !taskOnly && !readonly && m.blockedAction("stop", ids) == "" {
 				items = append(items, shortcut{"x", "Stop"})
 			}
-			if !taskOnly && !readonly {
+			if !taskOnly && !readonly && !pending {
 				items = append(items, shortcut{"r", "Restart"})
 			}
 			if open {

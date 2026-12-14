@@ -255,6 +255,11 @@ func (m Model) aggregateState(project string) (state string, externalOnly bool) 
 func (m Model) projectStatus(project string) string {
 	state, externalOnly := m.aggregateState(project)
 	if state == "stopped" {
+		for _, v := range m.snapshot.Services {
+			if v.Spec.ProjectID == project && m.activeAction(v.Spec.ID) == "start" {
+				return m.tone("… Start requested", amber)
+			}
+		}
 		return m.tone("- Not started", muted)
 	}
 	if externalOnly {

@@ -96,8 +96,18 @@ func (c *Coordinator) validate(ctx context.Context, p storedPlan) error {
 	if err != nil {
 		return err
 	}
-	if current.Fingerprint != p.state.Fingerprint {
+	if !current.Matches(p.state) {
 		return apiError("plan_conflict", "Relevant state changed; request a new plan")
 	}
 	return nil
+}
+
+// Matches permits a backend to prove that the only difference is joining
+// an already authorized dependency. Other backends require exact evidence.
+func (s PlanState) Matches(previous PlanState) bool {
+	if s.Fingerprint == previous.Fingerprint {
+		return true
+	}
+	join, ok := s.Data.(interface{ CanJoin(any) bool })
+	return ok && join.CanJoin(previous.Data)
 }

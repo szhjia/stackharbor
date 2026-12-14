@@ -6,6 +6,18 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-14
+
+### Fixed
+
+- Start independent projects from the same terminal while another service is
+  waiting for readiness. Stop a starting project with `x` without disturbing
+  other projects or losing a pending confirmation.
+- Share prerequisite launches across overlapping starts and reject duplicate
+  starts of the same target. Reserve declared ports before launching children
+  to prevent competing workspaces from claiming the same port.
+- Drain outstanding operations before closing a session.
+
 ## [0.10.2] - 2026-12-14
 
 ### Fixed
@@ -503,7 +515,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.3...HEAD
+[0.10.3]: https://github.com/szhjia/stackharbor/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/szhjia/stackharbor/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/szhjia/stackharbor/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/szhjia/stackharbor/compare/v0.9.3...v0.10.0

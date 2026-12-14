@@ -11,6 +11,7 @@ import (
 // PlanState is backend-owned execution data. Data must be an immutable private
 // value; it is never returned through the public protocol.
 type PlanState struct {
+	Scope       *OperationScope
 	Fingerprint string
 	Affected    []string
 	Stop        *StopScope
@@ -49,10 +50,11 @@ type storedPlan struct {
 	acceptedKey, operationID string
 }
 type operationRecord struct {
-	public Operation
-	plan   storedPlan
-	key    string
-	cancel context.CancelFunc
+	registered bool
+	public     Operation
+	plan       storedPlan
+	key        string
+	cancel     context.CancelFunc
 }
 type Coordinator struct {
 	mu                 sync.Mutex
@@ -63,6 +65,7 @@ type Coordinator struct {
 	plans              map[string]storedPlan
 	records            map[string]*operationRecord
 	queue              []string
+	running            map[string]*operationRecord
 	terminals          []string
 	wake               chan struct{}
 	ctx                context.Context
@@ -86,6 +89,7 @@ func New(identity Identity, backend Backend, options Options) *Coordinator {
 	identity.Capabilities = append([]string{}, identity.Capabilities...)
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Coordinator{identity: identity, backend: backend, opts: options, plans: map[string]storedPlan{}, records: map[string]*operationRecord{}, wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel, closeDone: make(chan struct{}), closeBudget: 30 * time.Second}
+	c.running = make(map[string]*operationRecord)
 	go c.work()
 	return c
 }

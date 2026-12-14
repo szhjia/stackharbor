@@ -40,6 +40,8 @@ type previewMsg struct {
 	err            error
 }
 type Model struct {
+	serial                                     uint64
+	running                                    []pendingAction
 	planned                                    *PlannedAction
 	controller                                 Controller
 	snapshot                                   model.Snapshot
@@ -60,6 +62,8 @@ type Model struct {
 }
 type tickMsg time.Time
 type actionMsg struct {
+	open      bool
+	serial    uint64
 	err       error
 	quit      bool
 	action    string
@@ -107,12 +111,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		m.busy = true
-		return m, m.command(v.action, v.ids)
+		return m.dispatch(v.action, v.ids)
 	case actionMsg:
+		m.snapshot = m.controller.Snapshot()
+		if v.serial != 0 {
+			return m.completed(v), nil
+		}
+		if v.open {
+			if v.err != nil && !m.confirm && !m.quitting && !m.busy {
+				m.status = v.err.Error()
+				m.statusError = true
+			}
+			return m, nil
+		}
 		m.planned = nil
 		m.busy = false
-		m.snapshot = m.controller.Snapshot()
 		if len(v.conflicts) > 0 && !m.quitting {
 			m.confirm = true
 			m.confirmOffset = 0

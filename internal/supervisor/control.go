@@ -17,8 +17,7 @@ import (
 	"github.com/szhjia/stackharbor/internal/process"
 )
 
-// ControlBackend adapts a Session to the control protocol. Writes are serialized
-// by the Coordinator, not recursively by Session methods.
+// ControlBackend derives scheduling scope and retained evidence from the same graph.
 type ControlBackend struct {
 	session     *Session
 	identity    control.Identity
@@ -67,18 +66,22 @@ func controlError(code, message string) *control.APIError {
 }
 
 type controlExecution struct {
-	ResourceKeys      []string
-	IDs               []model.ServiceID
-	Stopping          []model.ServiceID
-	LegacyOrder       []string
-	Conflicts         []model.PortConflict
-	Ports             []model.Port
-	LaunchFingerprint string
+	ResourceKeys []string
+	IDs          []model.ServiceID
+	Stopping     []model.ServiceID
+	LegacyOrder  []string
+	Conflicts    []model.PortConflict
+	Ports        []model.Port
+	Launch       *control.PlanState
+	binding      [32]byte
+	revisions    []controlRevision
 }
 type controlRevision struct {
-	ID              model.ServiceID
-	Generation      uint64
-	Owned, Observed []model.ProcessIdentity
+	// Only an implicit prerequisite may join a live session-owned generation.
+	joinable, fromStopped, stopped bool
+	ID                             model.ServiceID
+	Generation                     uint64
+	Owned, Observed                []model.ProcessIdentity
 }
 
 func (b *ControlBackend) PlanState(ctx context.Context, req control.PlanRequest) (control.PlanState, error) {
@@ -235,15 +238,32 @@ func (b *ControlBackend) planState(ctx context.Context, req control.PlanRequest)
 	relevant = uniqueServiceIDs(relevant)
 	affected = uniqueServiceIDs(affected)
 	stopping = uniqueServiceIDs(stopping)
+	var scope *control.OperationScope
+	// Legacy Compose and explicit listener release have effects outside
+	// the graph. Keep these and global restarts exclusive.
+	scoped := !global || action == "start" || action == "stop" && len(globalLegacyDocker) == 0
+	if scoped && !dockerAction && action != "release" {
+		scope = &control.OperationScope{Kind: action}
+		for _, id := range ids {
+			scope.Targets = append(scope.Targets, string(id))
+		}
+		for _, id := range relevant {
+			scope.Nodes = append(scope.Nodes, string(id))
+		}
+	}
 	revisions := []controlRevision{}
 	for _, id := range relevant {
 		e := s.entries[id]
 		if e == nil {
 			continue
 		}
-		r := controlRevision{ID: id, Generation: e.gen, Observed: append([]model.ProcessIdentity{}, e.observed...)}
+		r := controlRevision{stopped: e.state == "stopped", ID: id, Generation: e.gen, Observed: append([]model.ProcessIdentity{}, e.observed...)}
 		if e.handle != nil {
 			r.Owned = append([]model.ProcessIdentity{}, e.handle.Identities()...)
+		}
+		if scope != nil && action == "start" && !slices.Contains(ids, id) && e.canJoinLaunch() {
+			r.joinable = true
+			r.fromStopped = e.fromStopped
 		}
 		sortIdentities(r.Owned)
 		sortIdentities(r.Observed)
@@ -340,16 +360,26 @@ func (b *ControlBackend) planState(ctx context.Context, req control.PlanRequest)
 		Config       string
 		Inputs       map[string]string
 		Request      control.PlanRequest
-		Relevant     []controlRevision
 		Affected     []model.ServiceID
 		Resources    []string
 		ResourceKeys []string
 		Conflicts    []model.PortConflict
 		Stop         *control.StopScope
-	}{fmt.Sprintf("%x", sha256.Sum256(config)), inputs, req, revisions, affected, resourceBindings, resourceKeys, conflicts, stopScope})
-	out := control.PlanState{Fingerprint: fmt.Sprintf("%x", sha256.Sum256(binding)), Affected: []string{}, Stop: stopScope, Warnings: warnings, Data: controlExecution{
-		ResourceKeys: resourceKeys, IDs: ids, Stopping: stopping, LegacyOrder: globalLegacyDocker, Conflicts: conflicts, Ports: releasePorts,
-	}}
+	}{fmt.Sprintf("%x", sha256.Sum256(config)), inputs, req, affected, resourceBindings, resourceKeys, conflicts, stopScope})
+	digest := sha256.Sum256(binding)
+	fingerprint, _ := json.Marshal(struct {
+		Binding   [32]byte
+		Revisions []controlRevision
+	}{digest, revisions})
+	out := control.PlanState{
+		Scope: scope, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(fingerprint)),
+		Affected: []string{}, Stop: stopScope, Warnings: warnings,
+		Data: controlExecution{
+			binding: digest, revisions: revisions, ResourceKeys: resourceKeys,
+			IDs: ids, Stopping: stopping, LegacyOrder: globalLegacyDocker,
+			Conflicts: conflicts, Ports: releasePorts,
+		},
+	}
 	for _, id := range affected {
 		out.Affected = append(out.Affected, string(id))
 	}
@@ -364,11 +394,53 @@ func (b *ControlBackend) planState(ctx context.Context, req control.PlanRequest)
 			return control.PlanState{}, err
 		}
 		execution := out.Data.(controlExecution)
-		execution.LaunchFingerprint = launch.Fingerprint
+		execution.Launch = &launch
 		out.Data = execution
 	}
 	return out, nil
 }
+func (e *entry) canJoinLaunch() bool {
+	if e.spec.Control == "observe" || e.startErr != nil || e.attemptID == "" {
+		return false
+	}
+	switch e.state {
+	case "waiting", "starting", "running", "started":
+		return true
+	case "succeeded", "available":
+		return e.startUsers > 0 && e.startSucceeded
+	}
+	return false
+}
+
+// CanJoin compares all non-process evidence exactly, including the authorized
+// listener set and physical Docker identities. An implicit dependency that was
+// stopped may have been claimed by a concurrent start. Never accept a stopped
+// and restarted generation, a different known owner, or a changed observation.
+func (e controlExecution) CanJoin(previous any) bool {
+	old, ok := previous.(controlExecution)
+	if !ok || old.binding != e.binding || len(old.revisions) != len(e.revisions) {
+		return false
+	}
+	changed := false
+	for i, now := range e.revisions {
+		before := old.revisions[i]
+		if now.ID != before.ID || !slices.Equal(before.Observed, now.Observed) {
+			return false
+		}
+		if now.Generation == before.Generation && slices.Equal(before.Owned, now.Owned) {
+			continue
+		}
+		changed = true
+		if !now.joinable || len(before.Owned) != 0 {
+			return false
+		}
+		if now.Generation != before.Generation && (!before.stopped || !now.fromStopped || now.Generation != before.Generation+1) {
+			return false
+		}
+	}
+	return changed
+}
+
 func activeTask(state string) bool {
 	switch state {
 	case "waiting", "starting", "checking", "running-task", "verifying", "stopping":
@@ -427,7 +499,7 @@ func (b *ControlBackend) Execute(ctx context.Context, req control.PlanRequest, s
 	if err != nil {
 		return nil, err
 	}
-	if state.Fingerprint != "" && state.Fingerprint != current.Fingerprint {
+	if state.Fingerprint != "" && !current.Matches(state) {
 		return nil, controlError("plan_conflict", "Relevant state changed; request a new plan")
 	}
 	execution, ok := current.Data.(controlExecution)
@@ -469,7 +541,11 @@ func (b *ControlBackend) Execute(ctx context.Context, req control.PlanRequest, s
 	}
 	switch executeAction {
 	case "start", "all-start":
-		err = b.session.Start(ctx, execution.IDs)
+		if len(execution.ResourceKeys) > 0 {
+			err = b.session.start(ctx, execution.IDs, release)
+		} else {
+			err = b.session.Start(ctx, execution.IDs)
+		}
 	case "stop":
 		err = b.session.stopTargets(ctx, execution.Stopping)
 	case "restart":
@@ -525,7 +601,12 @@ func (b *ControlBackend) Execute(ctx context.Context, req control.PlanRequest, s
 		results = append(results, r)
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		err = controlError("execution_failed", "Action failed; inspect target results and logs")
+		var detail *control.APIError
+		if errors.As(err, &detail) && detail.Code == "operation_conflict" {
+			err = detail
+		} else {
+			err = controlError("execution_failed", "Action failed; inspect target results and logs")
+		}
 	}
 	return results, err
 }
@@ -609,7 +690,7 @@ func (b *ControlBackend) planConflictsAfterRelease(ctx context.Context, req cont
 	if err != nil {
 		return nil, err
 	}
-	if current.Fingerprint != approved.LaunchFingerprint {
+	if approved.Launch == nil || !current.Matches(*approved.Launch) {
 		return nil, controlError("plan_conflict", "Launch evidence changed during port release; request a new plan")
 	}
 	b.session.mu.Lock()

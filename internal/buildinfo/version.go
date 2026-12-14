@@ -1,4 +1,4 @@
 package buildinfo
 
-var Version = "0.10.2"
+var Version = "0.10.3"
 var Commit = "dev"
