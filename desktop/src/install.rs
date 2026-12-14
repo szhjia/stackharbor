@@ -1945,6 +1945,8 @@ mod tests {
         let actual = layout.home.join("user-managed-cli");
         symlink(&actual, layout.cli()).unwrap();
         let before = fs::read(layout.state.join("install.json")).unwrap();
+        // Release the fixture lock even during a concurrent fork/exec.
+        _lock.unlock().unwrap();
         drop(_lock);
 
         let result = setup(&layout, true, &agreement().hash, false, false, None).unwrap();
@@ -2010,6 +2012,8 @@ mod tests {
         let moved = layout.home.join("moved-agents");
         fs::rename(layout.home.join(".agents"), &moved).unwrap();
         symlink(&moved, layout.home.join(".agents")).unwrap();
+        // Release the fixture lock even during a concurrent fork/exec.
+        _lock.unlock().unwrap();
         drop(_lock);
         let error = uninstall(&layout, &crate::engine::Engine::default(), "/unused")
             .err()

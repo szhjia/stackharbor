@@ -995,8 +995,32 @@ mod tests {
             .is_err());
     }
 
+    // Concurrent process launches can inherit an open flock until exec.
+    // Keep immediate last-descriptor assertions in a process with no other tests.
+    fn run_lock_test_in_child() -> bool {
+        const MARKER: &str = "STACKHARBOR_ISOLATED_LOCK_TEST";
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var(MARKER).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(MARKER, name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        true
+    }
+
     #[test]
     fn previous_engine_blocks_upgrade_and_uninstall() {
+        if run_lock_test_in_child() {
+            return;
+        }
         const CHILD: &str = "STACKHARBOR_TEST_PREVIOUS_RUNTIME";
         if std::env::var_os(CHILD).is_some() {
             assert!(Engine::existing().is_err());
@@ -1026,6 +1050,9 @@ mod tests {
 
     #[test]
     fn upgrade_cannot_refresh_while_engine_owns_its_startup_lock() {
+        if run_lock_test_in_child() {
+            return;
+        }
         let runtime = std::env::temp_dir()
             .canonicalize()
             .unwrap()
