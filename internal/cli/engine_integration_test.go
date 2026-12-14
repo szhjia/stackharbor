@@ -137,6 +137,34 @@ func TestManagedCLIWorkspaceLifecycleAndDetachment(t *testing.T) {
 	if code, out, errs := managedCLIRun(t, "kill", "--root", root3, "--yes"); code != 0 {
 		t.Fatal(code, out, errs)
 	}
+	staleRoot, stalePIDFile := managedCLIWorkspace(t, base, "stale configuration")
+	managedCLIConsole(t, "run", staleRoot, "q")
+	registration := filepath.Join(staleRoot, "stackharbor.yaml")
+	original, err := os.ReadFile(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(registration, append(original, []byte("# updated registration\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	managedCLIConsole(t, "run", staleRoot, "q")
+	if code, out, errs := managedCLIRun(t, "start", "--root", staleRoot, "--target", "app/service/api", "--yes"); code != 2 ||
+		!strings.Contains(errs, "Opening a new terminal") ||
+		!strings.Contains(errs, "stackharbor kill --root '"+staleRoot+"'") {
+		t.Fatal("stale session did not report the scoped close command", code, out, errs)
+	}
+	if _, err = os.Stat(stalePIDFile); !os.IsNotExist(err) {
+		t.Fatal("a stale session started its service", err)
+	}
+	if code, out, errs := managedCLIRun(t, "kill", "--root", staleRoot, "--yes"); code != 0 {
+		t.Fatal("closing the stale session failed", code, out, errs)
+	}
+	if code, out, errs := managedCLIRun(t, "start", "--root", staleRoot, "--target", "app/service/api", "--dry-run"); code != 0 {
+		t.Fatal("start did not load the updated registration", code, out, errs)
+	}
+	if code, out, errs := managedCLIRun(t, "kill", "--root", staleRoot, "--yes"); code != 0 {
+		t.Fatal("closing the reopened fixture failed", code, out, errs)
+	}
 	// Run the new startup entry point as a separate client so its exit proves
 	// that the service is owned by the engine rather than the invoking CLI.
 	previewCode, preview, previewErr := managedCLIRun(t, "--daemon", "--root", root2, "--dry-run", "--json")

@@ -80,11 +80,11 @@ func executable(path string) (string, error) {
 }
 
 func runtimeDirectory() (string, error) {
-	base, err := os.UserCacheDir()
+	base, err := supervisor.DefaultControlDir()
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(base, "stackharbor", "desktop-run")
+	dir := filepath.Join(base, "desktop-run")
 	if override := os.Getenv("STACKHARBOR_DESKTOP_RUNTIME_DIR"); override != "" {
 		if !filepath.IsAbs(override) {
 			return "", errors.New("desktop runtime directory must be absolute")

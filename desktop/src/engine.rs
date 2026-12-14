@@ -247,7 +247,7 @@ const RUNTIME_ENVIRONMENT: [&str; 3] = [
 ];
 
 fn registration_runtime(app_home: &Path, account_home: &Path) -> Option<PathBuf> {
-    let runtime = default_runtime(&account_home.join("Library/Caches"));
+    let runtime = default_runtime(&account_home.join("Library/Application Support"));
     // For long paths Go uses the agent's temporary directory, which need not
     // be the desktop process's TMPDIR. Never open a guessed lock there.
     (app_home == account_home && account_home.is_absolute() && !needs_temporary_runtime(&runtime))
@@ -364,9 +364,6 @@ impl Engine {
     /// Read-only endpoint lookup, used for upgrade/uninstall. Never registers or
     /// kickstarts an engine merely to inspect whether it is idle.
     pub fn existing() -> Result<Option<Endpoint>, String> {
-        Self::existing_in(&Self::runtime_directory()?)
-    }
-    fn runtime_directory() -> Result<PathBuf, String> {
         let override_path = std::env::var_os("STACKHARBOR_ENGINE_RUNTIME_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -374,13 +371,45 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        runtime_path(
+        let uid = unsafe { libc::getuid() };
+        let runtime = runtime_path(
             &crate::protocol::cache_dir()?,
             override_path.as_deref(),
             &temporary,
-            unsafe { libc::getuid() },
-        )
+            uid,
+        )?;
+        if override_path.is_none() {
+            let previous = runtime_path(
+                &crate::protocol::home_dir()?.join("Library/Caches"),
+                None,
+                &temporary,
+                uid,
+            )?;
+            Self::check_previous_runtime(&previous)?;
+        }
+        Self::existing_in(&runtime)
     }
+
+    // Old engines can hold the startup lock before publishing an endpoint.
+    // Never create legacy files or send shutdown requests to a previous build.
+    fn check_previous_runtime(runtime: &Path) -> Result<(), String> {
+        let busy = "Close the previous StackHarbor engine with its cached CLI before upgrading or uninstalling.";
+        if Self::existing_in(runtime)?.is_some() {
+            return Err(busy.into());
+        }
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(runtime.join("engine.lock"))
+        {
+            Ok(file) => Self::try_engine_lock(file)?
+                .map(|_| ())
+                .ok_or_else(|| busy.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub fn idle_registration_lock(home: &Path) -> Result<Option<(fs::File, bool)>, String> {
         if RUNTIME_ENVIRONMENT[1..]
             .iter()
@@ -400,6 +429,7 @@ impl Engine {
                 return Ok(None);
             }
         }
+        Self::check_previous_runtime(&default_runtime(&home.join("Library/Caches")))?;
         let Some(lock) = Self::idle_registration_lock_in(&runtime)? else {
             return Ok(None);
         };
@@ -436,6 +466,16 @@ impl Engine {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(runtime.join("engine.lock"))
             .map_err(|e| e.to_string())?;
+        let Some(lock) = Self::try_engine_lock(lock)? else {
+            return Ok(None);
+        };
+        if Self::existing_in(&runtime)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(lock))
+    }
+
+    fn try_engine_lock(lock: fs::File) -> Result<Option<fs::File>, String> {
         let metadata = lock.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file()
             || metadata.uid() != unsafe { libc::geteuid() }
@@ -450,9 +490,6 @@ impl Engine {
             } else {
                 Err(error.to_string())
             };
-        }
-        if Self::existing_in(&runtime)?.is_some() {
-            return Ok(None);
         }
         Ok(Some(lock))
     }
@@ -959,6 +996,35 @@ mod tests {
     }
 
     #[test]
+    fn previous_engine_blocks_upgrade_and_uninstall() {
+        const CHILD: &str = "STACKHARBOR_TEST_PREVIOUS_RUNTIME";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(Engine::existing().is_err());
+            assert!(Engine::idle_shutdown().is_err());
+            return;
+        }
+        let home = Path::new("/private/tmp").join(format!("sh-old-{}", std::process::id()));
+        let old = default_runtime(&home.join("Library/Caches"));
+        Engine::check_previous_runtime(&old).unwrap();
+        assert!(!old.exists());
+        let lock = Engine::idle_registration_lock_in(&old).unwrap().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("engine::tests::previous_engine_blocks_upgrade_and_uninstall")
+            .arg("--exact")
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env_remove("STACKHARBOR_ENGINE_RUNTIME_DIR")
+            .status()
+            .unwrap();
+        drop(lock);
+        Engine::check_previous_runtime(&old).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(old.join("engine.sock")).unwrap();
+        assert!(Engine::check_previous_runtime(&old).is_err());
+        fs::remove_dir_all(home).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn upgrade_cannot_refresh_while_engine_owns_its_startup_lock() {
         let runtime = std::env::temp_dir()
             .canonicalize()
@@ -991,7 +1057,7 @@ mod tests {
         let app_tmp = crate::private::directory(&root.join("app")).unwrap();
         let launchd_tmp = crate::private::directory(&root.join("launchd")).unwrap();
         let home = root.join("long-home-".repeat(10));
-        let cache = home.join("Library/Caches");
+        let cache = home.join("Library/Application Support");
         let uid = unsafe { libc::getuid() };
         let app_runtime = runtime_path(&cache, None, &app_tmp, uid).unwrap();
         let actual_runtime = runtime_path(&cache, None, &launchd_tmp, uid).unwrap();
@@ -1009,7 +1075,7 @@ mod tests {
         assert_eq!(
             registration_runtime(Path::new("/Users/test"), Path::new("/Users/test")),
             Some(PathBuf::from(
-                "/Users/test/Library/Caches/stackharbor/engine-run"
+                "/Users/test/Library/Application Support/stackharbor/engine-run"
             ))
         );
         drop(engine);
@@ -1210,7 +1276,10 @@ mod tests {
     }
     #[test]
     fn long_home_runtime_fallback_matches_go_and_override_remains_explicit() {
-        let cache = PathBuf::from(format!("/Users/{}/Library/Caches", "long-user".repeat(12)));
+        let cache = PathBuf::from(format!(
+            "/Users/{}/Library/Application Support",
+            "long-user".repeat(12)
+        ));
         let resolved = runtime_path(&cache, None, Path::new("/tmp"), 501).unwrap();
         let digest = Sha256::digest(
             cache

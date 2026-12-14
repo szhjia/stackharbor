@@ -244,3 +244,24 @@ func TestRemoteDetachPreservesInflightOperationAndRefusesLaterWrites(t *testing.
 		t.Fatal("detach canceled host operation")
 	}
 }
+
+func TestRemoteSnapshotLossClearsStoppingUntilFreshObservation(t *testing.T) {
+	f := &remoteFixture{store: logs.NewStore(), snapshot: control.Snapshot{Nodes: []control.Node{{ID: "docs/service/dev", State: "stopping", ReadinessChecked: true}}}}
+	r := &Remote{api: f, store: logs.NewStore()}
+	if err := r.refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	previous := r.Snapshot()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.refresh(ctx); err == nil {
+		t.Fatal("expected lost observation")
+	}
+	if got := r.Snapshot().Services[0]; got.State != "unknown" || got.ReadinessChecked || got.Reason == "" || previous.Services[0].State != "stopping" {
+		t.Fatal(got)
+	}
+	f.snapshot.Nodes[0].State = "running"
+	if err := r.refresh(context.Background()); err != nil || r.Snapshot().Services[0].State != "running" {
+		t.Fatal(err, r.Snapshot())
+	}
+}

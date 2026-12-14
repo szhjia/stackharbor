@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -192,76 +193,72 @@ func (m Model) project() []string {
 	return out
 }
 
-func (m Model) aggregateState(project string) string {
-	priority := map[string]int{"stopped": 0, "running": 1, "started": 1, "unavailable": 6, "unhealthy": 6, "waiting": 2, "starting": 3, "stopping": 4, "unready": 5, "failed": 8, "blocked": 7, "unknown": 9, "succeeded": 1, "available": 1, "checking": 3, "verifying": 3, "running-task": 3}
-	best := "stopped"
-	run, total := 0, 0
+// Optional services contribute only when the project has no default service.
+// Project details still show each node's own state and reason.
+func (m Model) aggregateState(project string) (state string, externalOnly bool) {
+	hasDefault := slices.ContainsFunc(m.snapshot.Services, func(v model.ServiceSnapshot) bool {
+		return v.Spec.ProjectID == project && (v.Spec.Kind == "" || v.Spec.Kind == "service") &&
+			v.Spec.InAllActions()
+	})
+	serviceRunning, serviceStopped, starting, stopping := false, false, false, false
+	managedRunning, resourceAvailable := false, false
 	for _, v := range m.snapshot.Services {
-		if v.Spec.ProjectID == project {
-			if v.Spec.Kind == "service" || v.Spec.Kind == "" {
-				total++
-				if v.State == "running" || v.State == "started" {
-					run++
-				}
+		if v.Spec.ProjectID != project {
+			continue
+		}
+		service := v.Spec.Kind == "" || v.Spec.Kind == "service"
+		if hasDefault && service && !v.Spec.InAllActions() {
+			continue
+		}
+		state := v.State
+		external := v.Spec.Control == "observe"
+		if service && state == "stopped" && v.ObservedState != "" {
+			state = v.ObservedState
+			external = true
+		}
+		switch state {
+		case "unknown":
+			return "unknown", false
+		case "failed", "blocked", "unready", "unavailable", "unhealthy":
+			return "failed", false
+		case "starting", "waiting", "checking", "verifying", "running-task":
+			starting = true
+		case "stopping":
+			stopping = true
+		case "running", "started":
+			if service {
+				serviceRunning = true
+				managedRunning = managedRunning || !external
 			}
-			if priority[v.State] > priority[best] {
-				best = v.State
-			}
+		case "available":
+			resourceAvailable = true
+		case "stopped", "listening", "":
+			serviceStopped = serviceStopped || service
 		}
 	}
-	// Completed prerequisites do not replace the current service status.
-	if total > 0 && priority[best] <= 1 {
-		if run == total {
-			return "running"
-		}
-		if run > 0 {
-			return "partial"
-		}
-		return "stopped"
+	switch {
+	case starting:
+		return "starting", false
+	case stopping:
+		return "running", false
+	case serviceRunning && serviceStopped:
+		return "failed", false
+	case serviceRunning:
+		return "running", !managedRunning
+	case !serviceStopped && resourceAvailable:
+		return "running", false
+	default:
+		return "stopped", false
 	}
-	return best
 }
-func (m Model) aggregate(project string) string {
-	state := m.aggregateState(project)
-	if state == "partial" {
-		return "Partly running"
-	}
-	return stateLabel(state)
-}
+
 func (m Model) projectStatus(project string) string {
-	state := m.aggregateState(project)
+	state, externalOnly := m.aggregateState(project)
 	if state == "stopped" {
-		for _, v := range m.snapshot.Services {
-			if v.Spec.ProjectID == project {
-				for _, p := range ports(v) {
-					if p.Status == "external" {
-						if v.ObservedState == "running" {
-							return m.tone(fmt.Sprintf("● Running ext :%d", p.Port), green)
-						}
-						if v.ObservedState == "unready" {
-							return m.tone(fmt.Sprintf("! Unready ext :%d", p.Port), amber)
-						}
-						return m.tone(fmt.Sprintf("◐ External :%d", p.Port), amber)
-					}
-				}
-			}
-		}
 		return m.tone("- Not started", muted)
 	}
-	if state == "running" {
-		managed := false
-		for _, v := range m.snapshot.Services {
-			if v.Spec.ProjectID == project && v.Spec.Kind != "task" && v.Spec.Kind != "resource" && v.Spec.Control != "observe" && (v.State == "running" || v.State == "started") {
-				managed = true
-			}
-		}
-		if !managed {
-			return m.tone("● Running ext", green)
-		}
-		return m.tone("● Running", green)
-	}
-	if state == "partial" {
-		return m.tone("◐ Partly running", amber)
+	if externalOnly {
+		return m.tone("● Running ext", green)
 	}
 	return m.stateBadge(state)
 }

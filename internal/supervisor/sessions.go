@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,8 +71,25 @@ func sessionCacheDir() (string, error) {
 	if cache := os.Getenv("STACKHARBOR_CACHE_DIR"); cache != "" {
 		return cache, nil
 	}
+	return DefaultControlDir()
+}
+
+// DefaultControlDir is shared by the engine, session discovery and desktop.
+// macOS can purge Library/Caches while the process still holds its unlinked
+// locks and sockets. Live control state must survive that cleanup.
+func DefaultControlDir() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, "Library", "Application Support", "stackharbor"), nil
+	}
 	cache, err := os.UserCacheDir()
-	return filepath.Join(cache, "stackharbor"), err
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cache, "stackharbor"), nil
 }
 
 func currentSessionInfo(root string) SessionInfo {

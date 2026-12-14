@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/szhjia/stackharbor/internal/buildinfo"
 	"github.com/szhjia/stackharbor/internal/control"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -413,5 +415,56 @@ func TestSlowWorkspaceOpenDoesNotBlockOtherControls(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("workspace B failed to finish")
+	}
+}
+
+func TestOpenWaitsForClosingWorkspaceJournal(t *testing.T) {
+	s := testServer(t)
+	request := OpenRequest{
+		Root: registered(t), Namespace: privateTemp(t), Environment: []string{"PATH=/usr/bin:/bin"},
+	}
+	workspace, environment, err := loadManagedWorkspace(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalizing := make(chan struct{})
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	host, err := sessionhost.NewWithOptions(s.ctx, workspace, sessionhost.Options{
+		Namespace: request.Namespace, Managed: true, Environment: environment,
+		AfterClose: func(control.Operation) {
+			close(finalizing)
+			<-finish
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.hosts[workspaceKey(request.Namespace, request.Root)] = &hosted{host: host}
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- host.Close(t.Context()) }()
+	select {
+	case <-finalizing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("workspace close did not reach journal finalization")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if info, err := s.Open(ctx, request); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("reopen should wait for the old workspace journal: session=%q err=%v", info.SessionID, err)
+	}
+	release()
+	select {
+	case err := <-closeResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("workspace did not finish closing")
+	}
+	info, err := s.Open(t.Context(), request)
+	if err != nil || info.SessionID == host.SessionInfo().SessionID {
+		t.Fatalf("reopen did not produce a fresh workspace session: session=%q err=%v", info.SessionID, err)
 	}
 }

@@ -101,6 +101,14 @@ func (c *Coordinator) Identity() Identity {
 	v.Capabilities = append([]string{}, v.Capabilities...)
 	return v
 }
+
+// Closing reports whether the coordinator has accepted a close request.
+func (c *Coordinator) Closing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closing
+}
+
 func (c *Coordinator) Snapshot(ctx context.Context) (Snapshot, error) { return c.backend.Snapshot(ctx) }
 func (c *Coordinator) Logs(ctx context.Context, target string, after uint64, limit int) (LogPage, error) {
 	return c.backend.Logs(ctx, target, after, limit)

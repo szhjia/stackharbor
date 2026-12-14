@@ -52,6 +52,13 @@ func workspaceKey(namespace, root string) string {
 	sum := sha256.Sum256([]byte(namespace + "\x00" + root))
 	return fmt.Sprintf("%x", sum)
 }
+
+type catalogue struct {
+	DurableDefault bool                       `json:"durable_default,omitempty"`
+	Version        int                        `json:"version"`
+	Workspaces     map[string]*workspaceState `json:"workspaces"`
+}
+
 func readState(dir string) (*stateStore, error) {
 	s := &stateStore{directory: dir, entries: map[string]*workspaceState{}}
 	file := filepath.Join(dir, "workspaces.json")
@@ -75,10 +82,7 @@ func readState(dir string) (*stateStore, error) {
 	if err != nil || len(b) > 8*1024*1024 {
 		return nil, fmt.Errorf("engine catalogue exceeds limit")
 	}
-	var doc struct {
-		Version    int                        `json:"version"`
-		Workspaces map[string]*workspaceState `json:"workspaces"`
-	}
+	var doc catalogue
 	if json.Unmarshal(b, &doc) != nil || doc.Version != 1 || doc.Workspaces == nil {
 		return nil, fmt.Errorf("unsupported or corrupt engine catalogue; existing records preserved")
 	}
@@ -101,13 +105,15 @@ func readState(dir string) (*stateStore, error) {
 			w.Record.Issues = []string{"Previous workspace activity needs recovery review before starting."}
 		}
 	}
+	if !doc.DurableDefault {
+		if err := s.upgradeDefaultNamespace(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 func (s *stateStore) saveLocked() error {
-	doc := struct {
-		Version    int                        `json:"version"`
-		Workspaces map[string]*workspaceState `json:"workspaces"`
-	}{1, s.entries}
+	doc := catalogue{DurableDefault: true, Version: 1, Workspaces: s.entries}
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err

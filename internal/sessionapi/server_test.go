@@ -329,3 +329,35 @@ func TestHTTPPlanCapacityStatus(t *testing.T) {
 		t.Fatalf("capacity envelope=%+v err=%v", envelope, err)
 	}
 }
+
+func TestPlanExplainsHowToCloseStaleSessionFromOlderEngine(t *testing.T) {
+	for _, message := range []string{"Configuration input changed; reopen the session", "Target has not fully stopped"} {
+		t.Run(message, func(t *testing.T) {
+			response, err := json.Marshal(map[string]*control.APIError{
+				"error": {Code: "plan_conflict", Message: message},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &Client{
+				handshake: Handshake{Root: "/workspace with spaces/it's a workspace"},
+				http: &http.Client{Transport: testRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader(string(response)))}, nil
+				})},
+			}
+			_, err = client.Plan(t.Context(), control.PlanRequest{Action: "start", Targets: []string{"app/service/dev"}})
+			var api *control.APIError
+			if !errors.As(err, &api) || api.Code != "plan_conflict" {
+				t.Fatalf("wrong API error: %v", err)
+			}
+			if message == "Target has not fully stopped" {
+				if api.Message != message {
+					t.Fatalf("unrelated conflict was rewritten: %q", api.Message)
+				}
+			} else if !strings.Contains(api.Message, "Opening a new terminal") ||
+				!strings.HasSuffix(api.Message, `stackharbor kill --root '/workspace with spaces/it'"'"'s a workspace'`) {
+				t.Fatalf("missing scoped close guidance: %q", api.Message)
+			}
+		})
+	}
+}

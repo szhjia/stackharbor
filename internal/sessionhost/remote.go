@@ -203,6 +203,18 @@ func (r *Remote) refresh(ctx context.Context) error {
 	defer r.refreshMu.Unlock()
 	snapshot, err := r.api.Snapshot(ctx)
 	if err != nil {
+		// Never keep a transitional state on screen after losing observation.
+		// Readers can still hold the previous snapshot, so replace the slice.
+		r.mu.Lock()
+		services := make([]model.ServiceSnapshot, len(r.snapshot.Services))
+		for i, node := range r.snapshot.Services {
+			services[i] = model.ServiceSnapshot{Spec: node.Spec, State: "unknown",
+				Reason: "Session unavailable. Reattach after checking the engine. " + err.Error()}
+		}
+		r.snapshot.Services = services
+		r.snapshot.Docker, r.snapshot.LegacyDocker = nil, nil
+		r.snapshot.Tool = model.Metric{}
+		r.mu.Unlock()
 		return err
 	}
 	projected := remoteSnapshot(r.workspace, snapshot)

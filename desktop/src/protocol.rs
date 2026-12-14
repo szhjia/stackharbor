@@ -125,7 +125,7 @@ impl BackendReady {
 
 pub fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
-    let path = home_dir()?.join("Library/Caches");
+    let path = home_dir()?.join("Library/Application Support");
     #[cfg(target_os = "linux")]
     let path = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)

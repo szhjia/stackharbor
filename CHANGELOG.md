@@ -6,6 +6,24 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-14
+
+### Fixed
+
+- Keep macOS engine and session control files in Application Support so clearing
+  user caches no longer disconnects running workspaces. Preserve workspace
+  profiles and pending recovery checks across the move.
+- Wait for a closing session to finish before reopening it. Explain how to
+  reload changed configuration when terminals share a workspace session.
+- Show Unknown when the terminal loses its session snapshot. Base project
+  status on default services when present and flag partially running projects.
+
+### Upgrade notes
+
+- Use the previous CLI to close active workspaces and stop the old engine before
+  upgrading. If its control files are missing, check the running services before
+  scheduling maintenance. Old logs and operation receipts stay in the old directory.
+
 ## [0.10.1] - 2026-12-10
 
 ### Fixed
@@ -485,7 +503,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/szhjia/stackharbor/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/szhjia/stackharbor/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/szhjia/stackharbor/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/szhjia/stackharbor/compare/v0.9.2...v0.9.3

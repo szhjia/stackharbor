@@ -119,7 +119,7 @@ func (b *ControlBackend) planState(ctx context.Context, req control.PlanRequest)
 	}
 	if action != "close" && action != "stop" {
 		if err := s.checkInputs(); err != nil {
-			return control.PlanState{}, controlError("plan_conflict", "Configuration input changed; reopen the session")
+			return control.PlanState{}, control.StaleConfiguration(s.workspace.Root)
 		}
 	}
 	s.mu.Lock()

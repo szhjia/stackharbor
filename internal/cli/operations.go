@@ -51,11 +51,11 @@ func waitOperation(ctx context.Context, c *sessionapi.Client, info supervisor.Se
 func readCompletedOperation(root, id string) (control.Operation, error) {
 	cache := os.Getenv("STACKHARBOR_CACHE_DIR")
 	if cache == "" {
-		base, e := os.UserCacheDir()
+		base, e := supervisor.DefaultControlDir()
 		if e != nil {
 			return control.Operation{}, e
 		}
-		cache = filepath.Join(base, "stackharbor")
+		cache = base
 	}
 	cache, e := filepath.Abs(cache)
 	if e == nil {

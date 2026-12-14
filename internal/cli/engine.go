@@ -249,7 +249,27 @@ func openManagedSession(ctx context.Context, root, workspace string) (supervisor
 		return supervisor.SessionInfo{}, err
 	}
 	defer client.Close()
-	return client.Open(ctx, engine.OpenRequest{Root: canonical, Namespace: namespace, Workspace: workspace, Environment: os.Environ()})
+	request := engine.OpenRequest{Root: canonical, Namespace: namespace, Workspace: workspace, Environment: os.Environ()}
+	// An older shared engine can briefly hand out a closing session whose
+	// socket is already gone. Open requests alone never start any services.
+	deadline := time.Now().Add(time.Second)
+	for {
+		info, err := client.Open(ctx, request)
+		if err != nil {
+			return supervisor.SessionInfo{}, err
+		}
+		if _, err = os.Lstat(info.SocketPath); !errors.Is(err, os.ErrNotExist) {
+			return info, nil
+		}
+		if time.Now().After(deadline) {
+			return supervisor.SessionInfo{}, &control.APIError{Code: "unavailable", Message: "The workspace session socket did not become available; retry opening the workspace"}
+		}
+		select {
+		case <-ctx.Done():
+			return supervisor.SessionInfo{}, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func runManaged(ctx context.Context, root, workspace string, in io.Reader, out, errOut io.Writer) int {

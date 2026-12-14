@@ -63,11 +63,14 @@ func runtimePath() (string, error) {
 		}
 		return filepath.Clean(p), nil
 	}
-	cache, err := os.UserCacheDir()
+	cache, err := supervisor.DefaultControlDir()
 	if err != nil {
 		return "", err
 	}
-	p := filepath.Join(cache, "stackharbor", "engine-run")
+	return shortRuntime(filepath.Join(cache, "engine-run"))
+}
+
+func shortRuntime(p string) (string, error) {
 	if len(filepath.Join(p, "engine.sock")) >= 100 {
 		base, err := filepath.EvalSymlinks(os.TempDir())
 		if err != nil {

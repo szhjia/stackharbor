@@ -52,14 +52,9 @@ func ReadHistory(root string) ([]model.Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	cache := os.Getenv("STACKHARBOR_CACHE_DIR")
-	if cache == "" {
-		var err error
-		cache, err = os.UserCacheDir()
-		if err != nil {
-			return nil, err
-		}
-		cache = filepath.Join(cache, "stackharbor")
+	cache, err := sessionCacheDir()
+	if err != nil {
+		return nil, err
 	}
 	path := filepath.Join(cache, fmt.Sprintf("%x.lock.events.jsonl", sha256.Sum256([]byte(root))))
 	all := []model.Event{}

@@ -66,8 +66,11 @@ Changed listeners invalidate the plan; protected Docker/SSH forwarders and
 unknown identities are refused.
 
 Managed macOS `run`/`attach` connects to the existing workspace; `q`/Ctrl-C only
-detaches. Explicit `stop` or `kill --root ROOT --yes` closes the chosen scope.
-Use roots/session IDs for managed selection; the engine PID is shared.
+detaches. Opening another terminal can connect to that same workspace session.
+If a configuration input changes, run `stackharbor kill --root ROOT` to review and
+close that workspace session, then repeat the original command to load the new
+configuration. Use roots/session IDs for managed selection; the engine PID is
+shared.
 
 On Linux/default source builds, opening an occupied workspace displays its owner and
 close plan. Type `y`/`yes` and Enter to close it and reopen here, `f` and Enter to

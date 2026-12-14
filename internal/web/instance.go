@@ -60,11 +60,11 @@ func resolveNamespacePath(namespace string, create bool) (string, error) {
 		namespace = os.Getenv("STACKHARBOR_CACHE_DIR")
 	}
 	if namespace == "" {
-		base, err := os.UserCacheDir()
+		base, err := supervisor.DefaultControlDir()
 		if err != nil {
 			return "", err
 		}
-		namespace = filepath.Join(base, "stackharbor")
+		namespace = base
 	}
 	abs, err := filepath.Abs(namespace)
 	if err != nil {

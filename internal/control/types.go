@@ -1,7 +1,10 @@
 // Package control defines the public session protocol without exposing runtime configuration.
 package control
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type Identity struct {
 	WorkspaceID     string   `json:"workspace_id"`
@@ -152,3 +155,15 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string { return e.Message }
+
+// StaleConfiguration reports a frozen workspace input that has changed.
+func StaleConfiguration(root string) *APIError {
+	quotedRoot := "'" + strings.ReplaceAll(root, "'", "'\"'\"'") + "'"
+	return &APIError{
+		Code: "plan_conflict",
+		Message: "A configuration input differs from the active StackHarbor workspace session. " +
+			"Opening a new terminal can reconnect to that same session. " +
+			"After closing the workspace session, rerun your original command. " +
+			"Review and close this workspace with: stackharbor kill --root " + quotedRoot,
+	}
+}

@@ -78,6 +78,9 @@ func Serve(ctx context.Context, o Options) error {
 		return err
 	}
 	if o.RuntimeDir == "" {
+		if err := checkPreviousEngine(); err != nil {
+			return err
+		}
 		o.RuntimeDir, err = RuntimeDirectory()
 	} else {
 		o.RuntimeDir, err = privatePath(o.RuntimeDir)
@@ -382,13 +385,18 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 	s.lastUse = time.Now()
 	s.mu.Unlock()
 	if h != nil {
-		select {
-		case <-h.host.Done():
-		default:
+		if !h.host.Coordinator().Closing() {
 			if r.Workspace != "" && r.Workspace != h.workspace {
 				return supervisor.SessionInfo{}, liveWorkspaceConfigurationConflict()
 			}
 			return h.host.SessionInfo(), nil
+		}
+		// A successful close can already be visible in the completion journal
+		// while the old host is still finishing its workspace journal.
+		select {
+		case <-h.host.Done():
+		case <-ctx.Done():
+			return supervisor.SessionInfo{}, ctx.Err()
 		}
 	}
 	s.state.mu.Lock()

@@ -150,6 +150,11 @@ func (c *Client) Snapshot(ctx context.Context) (v control.Snapshot, err error) {
 }
 func (c *Client) Plan(ctx context.Context, req control.PlanRequest) (v control.Plan, err error) {
 	err = c.request(ctx, "POST", "/v1/plans", req, &v)
+	// A long-running v1 engine may still send the original ambiguous diagnostic.
+	var api *control.APIError
+	if errors.As(err, &api) && api.Code == "plan_conflict" && api.Message == "Configuration input changed; reopen the session" {
+		err = control.StaleConfiguration(c.handshake.Root)
+	}
 	return
 }
 func (c *Client) Submit(ctx context.Context, req control.SubmitRequest) (v control.Operation, err error) {
