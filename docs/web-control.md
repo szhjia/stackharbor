@@ -137,7 +137,9 @@ revalidates state. A lost acceptance response never authorizes automatic retry.
 
 `STACKHARBOR_CACHE_DIR` selects the discovery namespace for sessions and gateways;
 all control commands must use the same value as the target workspace session.
-An unclean managed workspace requires explicit recovery: inspect
+After a verified reboot the engine checks unclean managed workspaces.
+Opening waits briefly for a pending check and retries an incomplete scan.
+For a workspace that still requires explicit recovery, inspect
 `engine recover --root ROOT --dry-run --json`, stop recorded verified processes
 within authorized scope, then acknowledge only after manual review of unknown
 descendants. See [the separate recovery steps](desktop.md#daily-lifecycle).

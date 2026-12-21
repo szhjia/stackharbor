@@ -375,6 +375,9 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 		return supervisor.SessionInfo{}, err
 	}
 	key := workspaceKey(r.Namespace, r.Root)
+	if err := s.awaitRecovery(ctx, key); err != nil {
+		return supervisor.SessionInfo{}, err
+	}
 	release, err := s.reserve(ctx, key)
 	if err != nil {
 		return supervisor.SessionInfo{}, err
@@ -382,6 +385,7 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 	defer release()
 	s.mu.Lock()
 	h := s.hosts[key]
+	check := s.recoveryChecks[key]
 	s.lastUse = time.Now()
 	s.mu.Unlock()
 	if h != nil {
@@ -403,7 +407,7 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 	entry := s.state.entries[key]
 	if entry != nil && entry.RecoveryRequired {
 		s.state.mu.Unlock()
-		return supervisor.SessionInfo{}, &control.APIError{Code: "recovery_conflict", Message: "Workspace requires explicit recovery; no startup was replayed"}
+		return supervisor.SessionInfo{}, check.conflict()
 	}
 	if entry != nil && r.Workspace == "" {
 		r.Workspace = entry.Record.Workspace
@@ -455,7 +459,7 @@ func (s *Server) Open(ctx context.Context, r OpenRequest) (supervisor.SessionInf
 		s.budget.Register(host.Controller().Logs())
 		s.mu.Lock()
 		s.hosts[key] = &hosted{host: host, environment: append([]string{}, env...), workspace: w.WorkspaceFile}
-		delete(s.recoveryChecks, key)
+		s.forgetRecoveryCheckLocked(key)
 		s.mu.Unlock()
 		admitted.Store(true)
 	}

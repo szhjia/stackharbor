@@ -23,9 +23,11 @@ The shared engine PID is never a workspace shutdown target. Explicit
 observe-only resources. `engine ensure --json` demand-starts the registered
 macOS service, `engine status --json` observes it and `engine stop --json` refuses
 active projects/operations. Stop or close those scopes normally first. Login and
-reboot never replay project starts. An unclean exit marks workspaces
-`recovery_required`; preserve evidence and resolve recovery explicitly before
-launching again. Inspect `engine recover --root ROOT --dry-run --json` with the
+reboot never replay project starts. After an unclean exit, the engine checks
+workspaces marked `recovery_required`. A verified reboot and a clean check can
+restore access. From 0.10.4, opening waits briefly for a pending check and
+retries a scan that reported only incomplete observations. If still blocked,
+review the findings in Workspaces. Inspect `engine recover --root ROOT --dry-run --json` with the
 matching cached CLI. Within authorized stop scope, `engine recover --root ROOT
 --yes` stops only recorded verified identities. Recovery remains blocked until
 unknown/unrecorded descendants have been manually reviewed; only then use the

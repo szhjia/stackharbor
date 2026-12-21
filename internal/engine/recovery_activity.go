@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,8 @@ import (
 )
 
 type recoveryActivity struct {
+	executable  string
+	cwd         map[int32]string
 	paths       map[int32][]string
 	commands    map[int32]string
 	ports       map[int]bool
@@ -23,7 +26,12 @@ type recoveryActivity struct {
 }
 
 func readRecoveryActivity(ctx context.Context, checkPorts bool) recoveryActivity {
-	activity := recoveryActivity{paths: map[int32][]string{}, commands: map[int32]string{}, ports: map[int]bool{}}
+	activity := recoveryActivity{cwd: map[int32]string{}, paths: map[int32][]string{}, commands: map[int32]string{}, ports: map[int]bool{}}
+	if executable, err := os.Executable(); err == nil {
+		// Darwin lsof reports the resolved path even when the binary was
+		// invoked through a link such as /var -> /private/var.
+		activity.executable, _ = filepath.EvalSymlinks(executable)
+	}
 	self := int32(os.Getpid())
 	cmd := exec.CommandContext(ctx, "/bin/ps", "-ww", "-axo", "pid=,command=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
@@ -39,11 +47,14 @@ func readRecoveryActivity(ctx context.Context, checkPorts bool) recoveryActivity
 	}
 	if out, err := recoveryLsof(ctx, "-a", "-u", strconv.Itoa(os.Geteuid()), "-d", "cwd,txt"); err == nil {
 		activity.processRead = parseActivityFields(out, func(pid int32, fd, path string) bool {
-			if (fd == "cwd" || fd == "txt") && filepath.IsAbs(path) {
+			if fd == "cwd" && filepath.IsAbs(path) {
+				activity.cwd[pid] = path
+			}
+			if fd == "txt" && filepath.IsAbs(path) {
 				activity.paths[pid] = append(activity.paths[pid], path)
 			}
 			return true
-		}) && len(activity.paths[self]) != 0 && activity.commands[self] != ""
+		}) && (activity.cwd[self] != "" || len(activity.paths[self]) != 0) && activity.commands[self] != ""
 	}
 	if checkPorts {
 		activity.portRead = activity.readPorts(ctx, false) && activity.readPorts(ctx, true)
@@ -123,12 +134,42 @@ func (a recoveryActivity) readPorts(ctx context.Context, udp bool) bool {
 	})
 }
 
+// The client opening this workspace can be present in the startup snapshot.
+// Only discount an exact root selector on our own executable. A process name
+// or a similarly named flag on a different program is not sufficient proof.
+func (a recoveryActivity) workspaceCommand(pid int32, command, root string) string {
+	if a.executable == "" || !slices.Contains(a.paths[pid], a.executable) {
+		return command
+	}
+	for _, flag := range []string{" --root ", " --root="} {
+		before, after, ok := strings.Cut(command, flag+root)
+		if ok && (after == "" || strings.HasPrefix(after, " ")) {
+			return before + after
+		}
+	}
+	return command
+}
+
 func (a recoveryActivity) findings(scope *recoveryScope) []RecoveryFinding {
 	var findings []RecoveryFinding
 	pid := int32(0)
 	mark := func(candidate int32) {
 		if candidate != int32(os.Getpid()) && (pid == 0 || candidate < pid) {
 			pid = candidate
+		}
+	}
+	for candidate, cwd := range a.cwd {
+		// After reboot a terminal or editor can inherit the registration
+		// root. Exclude only this exact cwd when no service ran there.
+		// Executable paths, command lines and ports remain independent evidence.
+		if scope.SubdirectoriesOnly && len(scope.Directories) > 1 && cwd == scope.Directories[0] {
+			continue
+		}
+		for _, directory := range scope.Directories {
+			if config.Within(directory, cwd) {
+				mark(candidate)
+				break
+			}
 		}
 	}
 	for candidate, paths := range a.paths {
@@ -141,6 +182,9 @@ func (a recoveryActivity) findings(scope *recoveryScope) []RecoveryFinding {
 		}
 	}
 	for candidate, command := range a.commands {
+		if len(scope.Directories) > 0 && strings.Contains(command, " --root") {
+			command = a.workspaceCommand(candidate, command, scope.Directories[0])
+		}
 		for _, path := range scope.Directories {
 			if strings.Contains(command, path) {
 				mark(candidate)

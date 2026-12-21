@@ -92,6 +92,14 @@ ability to open a workspace after a verified system reboot, using the workspace
 directories and ports recorded with the previous session. A passing check clears
 the recovery record without starting a session or replaying any operation.
 
+Opening a workspace waits briefly for an active check. If the previous check
+only reported incomplete scans, opening requests one fresh check. When the
+saved session confirms all services and tasks ran in subdirectories, a process
+whose only link to the workspace is its current directory at the root does
+not block recovery. Older records lack this distinction. The engine also
+recognizes its own CLI's exact `--root` argument. It still checks service
+directories, executable paths, other command arguments and configured ports.
+
 The Workspaces page shows what needs review and can repeat the check. Surviving
 processes, occupied ports, uncertain observations, older records without a saved
 scope, and unverified Docker or task effects keep the workspace blocked. A restart

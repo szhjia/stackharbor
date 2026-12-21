@@ -6,6 +6,25 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-21
+
+### Fixed
+
+- Wait briefly for workspace recovery when opening the console after a reboot.
+  Retry an incomplete scan and show the reason for a blocked check, including
+  relevant process IDs and ports.
+- Recognize the CLI's own `--root` argument. When all services and tasks run in
+  subdirectories, a terminal at the workspace root alone no longer blocks recovery.
+
+### Security
+
+- Update the Vite development and build dependency from 8.3.5 to 8.3.8.
+
+### Upgrade notes
+
+- Earlier sessions lack the new launch directory information and may still
+  require review in Workspaces. Recovery never replays project starts.
+
 ## [0.10.3] - 2026-12-14
 
 ### Fixed
@@ -515,7 +534,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.3...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.4...HEAD
+[0.10.4]: https://github.com/szhjia/stackharbor/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/szhjia/stackharbor/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/szhjia/stackharbor/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/szhjia/stackharbor/compare/v0.10.0...v0.10.1

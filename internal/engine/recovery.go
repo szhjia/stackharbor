@@ -197,7 +197,7 @@ func (s *Server) recovery(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err = s.clearRecoveryLocked(key); err != nil {
 			return nil, err
 		}
-		delete(s.recoveryChecks, key)
+		s.forgetRecoveryCheckLocked(key)
 		return map[string]bool{"recovered": true}, nil
 	default:
 		return nil, &control.APIError{Code: "invalid_request", Message: "Recovery action must be stop or acknowledge"}

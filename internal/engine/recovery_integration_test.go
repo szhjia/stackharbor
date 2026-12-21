@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -92,6 +93,67 @@ func TestRecoveryAcknowledgementSurvivesEngineRestart(t *testing.T) {
 	info, err := client.Open(ctx, OpenRequest{Root: root, Namespace: ns, Environment: []string{"PATH=/usr/bin:/bin"}})
 	if err != nil || info.SessionID == "" {
 		t.Fatal("recovered workspace could not reopen", info, err)
+	}
+}
+
+func TestRecoveryClientFixture(t *testing.T) {
+	if os.Getenv("SH_RECOVERY_CLIENT_FIXTURE") == "1" {
+		time.Sleep(30 * time.Second)
+	}
+}
+
+func TestOpenRechecksTimedOutRebootInspectionWithTerminalAtRoot(t *testing.T) {
+	s, root, ns, key := interruptedMutation(t, true)
+	api := filepath.Join(root, "api")
+	if err := os.Mkdir(api, 0700); err != nil {
+		t.Fatal(err)
+	}
+	registration := "version: 2\nproject: {id: demo, name: Demo}\ncontext: {cwd: api}\nservices:\n  api:\n    run: {command: [/bin/sleep, '60']}\n"
+	if err := os.WriteFile(filepath.Join(root, "stackharbor.yaml"), []byte(registration), 0600); err != nil {
+		t.Fatal(err)
+	}
+	request := OpenRequest{Root: root, Namespace: ns, Environment: []string{"PATH=/usr/bin:/bin"}}
+	w, _, err := loadManagedWorkspace(s.ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.saveOpenedWorkspace(key, request, captureRecoveryScope(w, "previous")); err != nil {
+		t.Fatal(err)
+	}
+	s.state, err = readState(s.state.directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.bootID = "current"
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := exec.Command(executable, "-test.run=^TestRecoveryClientFixture$", "--", "--root", root)
+	terminal.Env = append(os.Environ(), "SH_RECOVERY_CLIENT_FIXTURE=1")
+	terminal.Dir = root
+	if err := terminal.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = terminal.Process.Kill(); _ = terminal.Wait() }()
+	s.recoveryChecks = map[string]RecoveryCheck{key: {State: "blocked", Findings: []RecoveryFinding{{Code: "inspection_unavailable"}}}}
+	defer s.recoveryWG.Wait()
+	info, err := s.Open(s.ctx, request)
+	if err != nil || info.SessionID == "" {
+		t.Fatalf("explicit open did not wait for a fresh check: %+v %v", info, err)
+	}
+	if _, err := process.CreatedMillis(s.ctx, int32(terminal.Process.Pid)); err != nil {
+		t.Fatalf("recovery stopped the unrelated process: %v", err)
+	}
+	if sessions, processes, operations := s.counts(); sessions != 1 || processes != 0 || operations != 0 {
+		t.Fatalf("unexpected replay: sessions=%d processes=%d operations=%d", sessions, processes, operations)
+	}
+	restored, err := readState(s.state.directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry := restored.entries[key]; entry == nil || entry.RecoveryRequired || entry.Mutation || len(entry.Attempts) != 0 || entry.RecoveryScope == nil || entry.RecoveryScope.BootID != s.bootID {
+		t.Fatalf("recovered journal not durable: %+v", entry)
 	}
 }
 

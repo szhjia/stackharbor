@@ -6,8 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/szhjia/stackharbor/internal/control"
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/process"
 )
@@ -73,6 +75,112 @@ func TestRecoveryActivityIdentifiesUnrecordedProcessesAndOccupiedPorts(t *testin
 	want = []RecoveryFinding{{Code: "process_scan_unavailable"}, {Code: "port_scan_unavailable"}}
 	if found := activity.findings(scope); !reflect.DeepEqual(found, want) {
 		t.Fatalf("incomplete evidence accepted: %+v", found)
+	}
+}
+
+func TestRecoveryDistinguishesRegistrationRootFromLaunchDirectories(t *testing.T) {
+	root := privateTemp(t)
+	child := filepath.Join(root, "api")
+	scopeFor := func(dirs ...string) *recoveryScope {
+		var project model.Project
+		for _, dir := range dirs {
+			project.Services = append(project.Services, model.Service{Cwd: dir})
+		}
+		return captureRecoveryScope(model.Workspace{Root: root, Projects: []model.Project{project}}, "old")
+	}
+	subdirs := scopeFor(child)
+	for _, tc := range []struct {
+		name                     string
+		scope                    *recoveryScope
+		cwd, executable, command string
+		block                    bool
+	}{
+		{"root console", subdirs, root, "/usr/bin/tool", "tool", false},
+		{"service cwd", subdirs, child, "/usr/bin/tool", "tool", true},
+		{"nested cwd", subdirs, filepath.Join(child, "lib"), "", "", true},
+		{"workspace executable", subdirs, root, filepath.Join(root, "worker"), "", true},
+		{"workspace argument", subdirs, root, "", "python " + filepath.Join(root, "worker.py"), true},
+		{"mixed launch directories", scopeFor(child, root), root, "", "", true},
+		{"unknown launch directory", scopeFor(child, ""), root, "", "", true},
+		{"legacy scope", &recoveryScope{Directories: []string{root, child}}, root, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			activity := recoveryActivity{
+				cwd: map[int32]string{42: tc.cwd}, paths: map[int32][]string{42: {tc.executable}},
+				commands: map[int32]string{42: tc.command}, processRead: true,
+			}
+			var want []RecoveryFinding
+			if tc.block {
+				want = []RecoveryFinding{{Code: "workspace_process_present", PID: 42}}
+			}
+			if got := activity.findings(tc.scope); !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestRecoveryExcludesOnlyVerifiedClientRootSelector(t *testing.T) {
+	root := filepath.Join(privateTemp(t), "my workspace")
+	scope := &recoveryScope{Directories: []string{root}}
+	const client = "/opt/tools/stackharbor"
+	for _, tc := range []struct {
+		name, executable, command string
+		block                     bool
+	}{
+		{"open", client, "stackharbor run --root " + root + " --no-desktop", false},
+		{"equals", client, "stackharbor --root=" + root, false},
+		{"unverified image", "", "stackharbor run --root " + root, true},
+		{"other binary", "/bin/worker", "worker --root " + root, true},
+		{"nested path", client, "stackharbor --root " + root + "/sub", true},
+		{"other argument", client, "stackharbor --root " + root + " --workspace " + root + "/profile.yaml", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			activity := recoveryActivity{
+				executable: client, paths: map[int32][]string{42: {tc.executable}},
+				commands: map[int32]string{42: tc.command}, processRead: true,
+			}
+			found := activity.findings(scope)
+			if (len(found) > 0) != tc.block {
+				t.Fatalf("unexpected client findings: %+v", found)
+			}
+		})
+	}
+}
+
+func TestOpenPreservesRecoveryWhenCheckIsCancelledOrBlocked(t *testing.T) {
+	s, root, ns, key := interruptedMutation(t, false)
+	request := OpenRequest{Root: root, Namespace: ns}
+	done := make(chan struct{})
+	s.recoveryChecks = map[string]RecoveryCheck{key: {State: "checking", done: done}}
+	s.recoveryWorker = true // Complete the pending check explicitly below.
+	s.queueRecovery(ns, root)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Open(ctx, request); !errors.Is(err, context.Canceled) {
+		t.Fatalf("open did not respect cancellation during recovery: %v", err)
+	}
+	if s.recoveryChecks[key].done != done || s.opening[key] != nil {
+		t.Fatal("open replaced the check or reserved a workspace under inspection")
+	}
+	entry := s.state.entries[key]
+	s.finishRecoveryCheck(recoveryCandidate{key: key, entry: entry}, []RecoveryFinding{
+		{Code: "workspace_process_present", PID: 42}, {Code: "port_in_use", Port: 24101}, {Code: "inspection_unavailable"},
+	})
+	s.recoveryWorker = false
+	select {
+	case <-done:
+	default:
+		t.Fatal("completed check did not wake waiting clients")
+	}
+	_, err := s.Open(context.Background(), request)
+	var conflict *control.APIError
+	if !errors.As(err, &conflict) || conflict.Code != "recovery_conflict" ||
+		!strings.Contains(err.Error(), "PID 42") || !strings.Contains(err.Error(), "port 24101") {
+		t.Fatalf("open lost the recovery findings: %v", err)
+	}
+	if !entry.RecoveryRequired || !entry.Mutation || s.hosts[key] != nil || s.recoveryWorker {
+		t.Fatal("open retried a concrete conflict or cleared the interrupted operation")
 	}
 }
 
