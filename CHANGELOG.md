@@ -6,6 +6,19 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.6] - 2026-12-26
+
+### Changed
+
+- Rebuild the macOS desktop app and Linux CLI packages from the 0.10.5
+  codebase. The scheduling and startup fixes from 0.10.5 are unchanged.
+
+### Upgrade notes
+
+- Upgrading from 0.10.5 is optional. No project configuration changes are
+  required. On macOS, let active work finish before switching the CLI and
+  engine in Settings.
+
 ## [0.10.5] - 2026-12-26
 
 ### Fixed
@@ -555,7 +568,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.5...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.6...HEAD
+[0.10.6]: https://github.com/szhjia/stackharbor/compare/v0.10.5...v0.10.6
 [0.10.5]: https://github.com/szhjia/stackharbor/compare/v0.10.4...v0.10.5
 [0.10.4]: https://github.com/szhjia/stackharbor/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/szhjia/stackharbor/compare/v0.10.2...v0.10.3
