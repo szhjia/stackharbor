@@ -6,11 +6,26 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-26
+
 ### Fixed
 
 - Give macOS engine-managed services and tasks application scheduling policy
   so cold builds can reach readiness without inheriting the background
   engine's resource limits. The engine itself stays in the background.
+- Confirm that the target program started before reporting a successful
+  launch on macOS. Discard expired launch requests even when the engine
+  temporarily stops responding.
+
+### Security
+
+- Update the frontend test dependency parse5 from 8.0.1 to 8.1.1.
+
+### Upgrade notes
+
+- No project configuration changes are required. On macOS, let active work
+  finish and stop running projects before switching the CLI and engine to
+  the new version in Settings. Existing sessions keep using the old engine.
 
 ## [0.10.4] - 2026-12-21
 
@@ -540,7 +555,8 @@ Initial public release.
 - Read-only discovery/validation JSON, safe init drafts, portable demos and reusable registration skill.
 - Four platform archives; native macOS and Linux runtime verification. Detached daemons and container ownership are outside this release.
 
-[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.4...HEAD
+[Unreleased]: https://github.com/szhjia/stackharbor/compare/v0.10.5...HEAD
+[0.10.5]: https://github.com/szhjia/stackharbor/compare/v0.10.4...v0.10.5
 [0.10.4]: https://github.com/szhjia/stackharbor/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/szhjia/stackharbor/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/szhjia/stackharbor/compare/v0.10.1...v0.10.2
