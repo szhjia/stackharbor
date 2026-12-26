@@ -6,6 +6,12 @@ Notable user-facing changes are recorded here, newest first. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Give macOS engine-managed services and tasks application scheduling policy
+  so cold builds can reach readiness without inheriting the background
+  engine's resource limits. The engine itself stays in the background.
+
 ## [0.10.4] - 2026-12-21
 
 ### Fixed

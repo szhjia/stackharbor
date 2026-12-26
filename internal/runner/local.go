@@ -82,7 +82,7 @@ func (l *local) Start(ctx context.Context, s model.Service, output func(string, 
 	if cmd.Err != nil {
 		return nil, cmd.Err
 	}
-	var release *os.File
+	var gate *launchGate
 	launchID := ""
 	if l.journal != nil {
 		var err error
@@ -94,18 +94,11 @@ func (l *local) Start(ctx context.Context, s model.Service, output func(string, 
 		if err != nil {
 			return nil, l.abortIntent(launchID, err)
 		}
-		read, write, err := os.Pipe()
+		cmd, gate, err = gateCommand(executable, cmd)
 		if err != nil {
 			return nil, l.abortIntent(launchID, err)
 		}
-		release = write
-		defer release.Close()
-		defer read.Close()
-		target := cmd.Path
-		cmd = exec.Command(executable, append([]string{execGateMode, target}, s.Command...)...)
-		cmd.Dir = s.Cwd
-		cmd.Env = environment
-		cmd.ExtraFiles = []*os.File{read}
+		defer gate.close()
 	}
 	cmd.WaitDelay = time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -134,54 +127,46 @@ func (l *local) Start(ctx context.Context, s model.Service, output func(string, 
 			}
 		}()
 	}
-	if err := cmd.Start(); err != nil {
+	err := cmd.Start()
+	// Close our copies immediately. A dead launcher must yield EOF on the
+	// status pipe, and a missing gate must not look like a successful write.
+	for _, file := range cmd.ExtraFiles {
+		file.Close()
+	}
+	if err != nil {
 		return nil, l.abortIntent(launchID, err)
+	}
+	abort := func(cause error) (Handle, error) {
+		cmd.Process.Kill()
+		cmd.Wait()
+		cmd.Stdout.(*io.PipeWriter).Close()
+		cmd.Stderr.(*io.PipeWriter).Close()
+		wg.Wait()
+		// An interrupted exec confirmation can leave ownership uncertain.
+		// Never discard the journal while an unknown group member remains.
+		if err := h.verifyGroupEmpty(context.Background()); err != nil {
+			return nil, errors.Join(cause, err, h.markRecovery())
+		}
+		return nil, l.abortIntent(launchID, cause)
 	}
 	info, err := process.ReadIdentity(context.Background(), l.reader, int32(cmd.Process.Pid))
 	if err == nil && l.managed && (info.Identity.PID != int32(cmd.Process.Pid) || info.Identity.CreatedMillis <= 0 || info.PGID != int32(cmd.Process.Pid)) {
 		err = fmt.Errorf("invalid process identity")
 	}
 	if err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
-		cmd.Stdout.(*io.PipeWriter).Close()
-		cmd.Stderr.(*io.PipeWriter).Close()
-		wg.Wait()
-		return nil, l.abortIntent(launchID, fmt.Errorf("cannot establish process identity: %w", err))
+		return abort(fmt.Errorf("cannot establish process identity: %w", err))
 	}
 	h.owned[info.Identity.PID] = info.Identity
-	if l.journal != nil {
+	if gate != nil {
 		h.rootIdentity = info.Identity
 		h.groupProbe = syscall.Kill
 		if err := l.journal.Launched(launchID, info.Identity); err != nil {
-			release.Close()
-			cmd.Process.Kill()
-			cmd.Wait()
-			cmd.Stdout.(*io.PipeWriter).Close()
-			cmd.Stderr.(*io.PipeWriter).Close()
-			wg.Wait()
-			return nil, l.abortIntent(launchID, fmt.Errorf("cannot persist launched identity: %w", err))
+			return abort(fmt.Errorf("cannot persist launched identity: %w", err))
 		}
 		h.persisted = []model.ProcessIdentity{info.Identity}
-		if err := ctx.Err(); err != nil {
-			release.Close()
-			cmd.Process.Kill()
-			cmd.Wait()
-			cmd.Stdout.(*io.PipeWriter).Close()
-			cmd.Stderr.(*io.PipeWriter).Close()
-			wg.Wait()
-			return nil, l.abortIntent(launchID, err)
+		if err := gate.authorize(ctx, cmd.Process); err != nil {
+			return abort(err)
 		}
-		if _, err := release.Write([]byte{1}); err != nil {
-			release.Close()
-			cmd.Process.Kill()
-			cmd.Wait()
-			cmd.Stdout.(*io.PipeWriter).Close()
-			cmd.Stderr.(*io.PipeWriter).Close()
-			wg.Wait()
-			return nil, l.abortIntent(launchID, fmt.Errorf("cannot release exec gate: %w", err))
-		}
-		release.Close()
 		process.InvalidateTopology(l.reader)
 	} else {
 		h.capture(context.Background())

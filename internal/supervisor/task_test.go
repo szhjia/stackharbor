@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/szhjia/stackharbor/internal/model"
 	"github.com/szhjia/stackharbor/internal/observe"
@@ -11,6 +12,36 @@ import (
 	"testing"
 	"time"
 )
+
+type taskLaunchError struct{ cause error }
+
+func (r taskLaunchError) Start(context.Context, model.Service, func(string, string)) (runner.Handle, error) {
+	return nil, fmt.Errorf("private launch details: %w", r.cause)
+}
+
+func TestTaskLaunchPreservesCancellationWithoutLeakingDetails(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, errors.New("private command")} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			t.Setenv("STACKHARBOR_CACHE_DIR", t.TempDir())
+			task := service("app/task/check")
+			task.Kind = "task"
+			task.Task = &model.TaskSpec{Policy: "always", Effect: "read-only"}
+			ws := model.Workspace{Root: t.TempDir(), Projects: []model.Project{{ID: "app", Services: []model.Service{task}}}}
+			s, err := New(ws, taskLaunchError{cause}, observe.NewPortProbe(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Shutdown(context.Background())
+			err = s.Start(t.Context(), []model.ServiceID{task.ID})
+			if err == nil || strings.Contains(err.Error(), "private") {
+				t.Fatalf("unsafe or missing task error: %v", err)
+			}
+			if (cause == context.Canceled || cause == context.DeadlineExceeded) && !errors.Is(err, cause) {
+				t.Fatalf("lost task launch cause %v: %v", cause, err)
+			}
+		})
+	}
+}
 
 func TestRedactSensitiveEnvironmentValues(t *testing.T) {
 	for _, tc := range []struct {

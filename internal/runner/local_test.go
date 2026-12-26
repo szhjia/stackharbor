@@ -23,6 +23,10 @@ func TestRunnerFixture(t *testing.T) {
 		return
 	}
 	switch mode {
+	case "managed":
+		fmt.Printf("%d:%d:%s:%s:%s\n", os.Getpid(), syscall.Getpgrp(), os.Args[0], os.Getenv("DYLD_LIBRARY_PATH"), os.Getenv("SH_GATE_PATH"))
+		fmt.Fprintln(os.Stderr, os.Args[len(os.Args)-1])
+		os.Exit(17)
 	case "echo":
 		d, _ := os.Getwd()
 		fmt.Println(d, os.Getenv("SH_VALUE"))
@@ -57,7 +61,11 @@ func TestRunnerFixture(t *testing.T) {
 			time.Sleep(time.Second)
 			os.Exit(0)
 		}
-		select {}
+		// Stay alive until stopped. With no other runnable goroutines an
+		// empty select can make a static Go test process exit as deadlocked.
+		if err := c.Wait(); err != nil {
+			os.Exit(4)
+		}
 	case "child":
 		signal.Ignore(syscall.SIGTERM)
 		fmt.Printf("ready=%d\n", os.Getpid())

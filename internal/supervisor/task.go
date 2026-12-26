@@ -132,6 +132,14 @@ func (s *Session) taskCommand(ctx context.Context, id model.ServiceID, gen uint6
 		}
 	})
 	if err != nil {
+		// A managed launch can be canceled before it returns a handle.
+		// Preserve that outcome without exposing command or environment data.
+		if errors.Is(err, context.Canceled) {
+			return -1, "", context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return -1, "", context.DeadlineExceeded
+		}
 		return -1, "", errors.New("Unable to start task command (check executable and environment)")
 	}
 	s.mu.Lock()

@@ -161,6 +161,42 @@ func TestManagedGatePersistsIdentityBeforeExecutingFrozenPATH(t *testing.T) {
 	}
 }
 
+func TestManagedGateExecPreservesGroupArgumentsStreamsAndExit(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Symlink(os.Args[0], filepath.Join(root, "test tool")); err != nil {
+		t.Fatal(err)
+	}
+	const literal = "-a $(false) *"
+	spec := model.Service{
+		Command: []string{"test tool", "-test.run=^TestRunnerFixture$", "--", literal},
+		Cwd:     root, EnvFrozen: true,
+		Env: map[string]string{"PATH": ".", "SH_FIXTURE": "managed", "DYLD_LIBRARY_PATH": root, "SH_GATE_PATH": "user"},
+	}
+	var pid int32
+	journal := &memoryJournal{onLaunched: func(id model.ProcessIdentity) { pid = id.PID }}
+	var mu sync.Mutex
+	output := map[string]string{}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	h, err := NewManaged(process.NewReader(), journal).Start(ctx, spec, func(stream, line string) {
+		mu.Lock()
+		defer mu.Unlock()
+		output[stream] += line
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-h.Done():
+		want := fmt.Sprintf("%d:%d:test tool:%s:user", pid, pid, root)
+		if result.Code != 17 || output["stdout"] != want || output["stderr"] != literal {
+			t.Fatalf("gate changed process or output: exit=%+v streams=%q, want stdout %q stderr %q", result, output, want, literal)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 func TestVerifiedSignalAlwaysBypassesSharedIdentityCache(t *testing.T) {
 	reader := &sharedSignalReader{identity: model.ProcessIdentity{PID: 10, CreatedMillis: 1}}
 	cached := process.NewSharedReader(reader, func() time.Duration { return time.Hour })
